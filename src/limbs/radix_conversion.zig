@@ -148,6 +148,51 @@ pub fn formatDigitsBasecase(str: [*]u8, base: c_int, s1p: []Limb) usize {
 
     const b: u32 = @intCast(base);
     if ((b & (b - 1)) == 0) {
+        if (b == 16) {
+            // Fast path: exact 16 nibbles per 64-bit limb (no u128 / runtime shift).
+            const top_w = s1p[n - 1];
+            const top_bits: usize = 64 - @as(usize, @clz(top_w));
+            const top_digits: usize = (top_bits + 3) >> 2;
+            const ndigits: usize = (n - 1) * 16 + top_digits;
+            var pos: usize = ndigits;
+            for (0 .. n - 1) |i| {
+                const w = s1p[i];
+                pos -= 16;
+                inline for (0..16) |k| {
+                    str[pos + (15 - k)] = @truncate((w >> @as(u6, @intCast(4 * k))) & 0xF);
+                }
+            }
+            var rem_w = top_w;
+            var j: usize = top_digits;
+            while (j > 0) {
+                j -= 1;
+                str[j] = @truncate(rem_w & 0xF);
+                rem_w >>= 4;
+            }
+            return ndigits;
+        }
+        if (b == 256) {
+            const top_w = s1p[n - 1];
+            const top_bits: usize = 64 - @as(usize, @clz(top_w));
+            const top_digits: usize = (top_bits + 7) >> 3;
+            const ndigits: usize = (n - 1) * 8 + top_digits;
+            var pos: usize = ndigits;
+            for (0 .. n - 1) |i| {
+                const w = s1p[i];
+                pos -= 8;
+                inline for (0..8) |k| {
+                    str[pos + (7 - k)] = @truncate(w >> @as(u6, @intCast(8 * k)));
+                }
+            }
+            var rem_w = top_w;
+            var j: usize = top_digits;
+            while (j > 0) {
+                j -= 1;
+                str[j] = @truncate(rem_w);
+                rem_w >>= 8;
+            }
+            return ndigits;
+        }
         const shift: u7 = @intCast(@ctz(b));
         const bits: usize = (n - 1) * 64 + (64 - @as(usize, @clz(s1p[n - 1])));
         const ndigits = (bits + shift - 1) / shift;
@@ -257,6 +302,50 @@ pub fn parseDigitsBasecase(rp: [*]Limb, str: [*]const u8, strsize: usize, base: 
     const digits = str[start..strsize];
     const b: u32 = @intCast(base);
     if ((b & (b - 1)) == 0) {
+        if (b == 16) {
+            var out_len: usize = 0;
+            var idx: usize = digits.len;
+            while (idx >= 16) {
+                idx -= 16;
+                var w: Limb = 0;
+                inline for (0..16) |k| {
+                    w |= @as(Limb, digits[idx + (15 - k)]) << @as(u6, @intCast(4 * k));
+                }
+                rp[out_len] = w;
+                out_len += 1;
+            }
+            if (idx > 0) {
+                var w: Limb = 0;
+                for (digits[0..idx]) |d| {
+                    w = (w << 4) | @as(Limb, d);
+                }
+                rp[out_len] = w;
+                out_len += 1;
+            }
+            return normalizeLen(rp[0..out_len]);
+        }
+        if (b == 256) {
+            var out_len: usize = 0;
+            var idx: usize = digits.len;
+            while (idx >= 8) {
+                idx -= 8;
+                var w: Limb = 0;
+                inline for (0..8) |k| {
+                    w |= @as(Limb, digits[idx + (7 - k)]) << @as(u6, @intCast(8 * k));
+                }
+                rp[out_len] = w;
+                out_len += 1;
+            }
+            if (idx > 0) {
+                var w: Limb = 0;
+                for (digits[0..idx]) |d| {
+                    w = (w << 8) | @as(Limb, d);
+                }
+                rp[out_len] = w;
+                out_len += 1;
+            }
+            return normalizeLen(rp[0..out_len]);
+        }
         const shift: u7 = @intCast(@ctz(b));
         var acc: u128 = 0;
         var acc_bits: u7 = 0;

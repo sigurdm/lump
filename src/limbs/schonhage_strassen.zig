@@ -837,6 +837,160 @@ pub fn squareSchonhageStrassen(allocator: memory.Allocator, rp: []Limb, a: []con
     scaleAndRecombine(rp, buf_a, 2 * p.ka - 1, p.m, p.L, p.k, tmps[0]);
 }
 
+/// Choose cyclic wrap-around width `W = K * m >= min_w` for `mulModBpowMinus1`.
+pub fn chooseWrapWidth(min_w: usize) usize {
+    const k: u6 = if (min_w <= 512)
+        5
+    else if (min_w <= 1024)
+        6
+    else if (min_w <= 2048)
+        7
+    else if (min_w <= 6144)
+        8
+    else if (min_w <= 12288)
+        9
+    else if (min_w <= 49152)
+        10
+    else if (min_w <= 196608)
+        11
+    else if (min_w <= 786432)
+        12
+    else
+        13;
+    const K: usize = @as(usize, 1) << @as(std.math.Log2Int(usize), @intCast(k));
+    const m: usize = @max(@as(usize, 1), (min_w + K - 1) / K);
+    return K * m;
+}
+
+fn chooseWrapParams(a_len: usize, b_len: usize, W: usize) SsaParams {
+    const k: u6 = if (W <= 512)
+        5
+    else if (W <= 1024)
+        6
+    else if (W <= 2048)
+        7
+    else if (W <= 6144)
+        8
+    else if (W <= 12288)
+        9
+    else if (W <= 49152)
+        10
+    else if (W <= 196608)
+        11
+    else if (W <= 786432)
+        12
+    else
+        13;
+    const K: usize = @as(usize, 1) << @as(std.math.Log2Int(usize), @intCast(k));
+    std.debug.assert(W % K == 0);
+    const m: usize = W / K;
+    const ka = (a_len + m - 1) / m;
+    const kb = (b_len + m - 1) / m;
+    std.debug.assert(ka <= K and kb <= K);
+    const min_k: u64 = @intCast(@min(ka, kb));
+    const extra_bits: usize = @as(usize, 64 - @clz(min_k)) + 1;
+    const min_bits: usize = 128 * m + extra_bits;
+    const raw_L: usize = (min_bits + 63) / 64;
+    const align_pow2: usize = if (k <= 7) 2 else (@as(usize, 1) << @intCast(k - 7));
+    const align_sqrt2: usize = if (k <= 8) 2 else (@as(usize, 1) << @intCast(k - 8));
+    const L_pow2 = ((raw_L + align_pow2 - 1) / align_pow2) * align_pow2;
+    const L_sqrt2 = ((raw_L + align_sqrt2 - 1) / align_sqrt2) * align_sqrt2;
+    const L = if (L_sqrt2 < L_pow2 and 24 * (L_pow2 - L_sqrt2) >= L_pow2) L_sqrt2 else L_pow2;
+    std.debug.assert((256 * L) % K == 0);
+    return .{ .k = k, .K = K, .m = m, .L = L, .ka = ka, .kb = kb };
+}
+
+fn addModBpowMinus1(rp: []Limb, off_in: usize, src: []const Limb) void {
+    const W = rp.len;
+    var off = off_in % W;
+    var rem = src;
+    while (rem.len > 0) {
+        const take = @min(rem.len, W - off);
+        var c = add_sub.add(rp[off..W], rp[off..W], rem[0..take]);
+        while (c != 0) {
+            c = add_sub.addLimb(rp, rp, c);
+        }
+        rem = rem[take..];
+        off = 0;
+    }
+}
+
+/// Cyclic wrap-around Schönhage–Strassen multiplication modulo `B^W - 1` where `W = rp.len`
+/// was returned by `chooseWrapWidth`. Result is strictly normalized in `[0, B^W - 2]`
+/// (all-`maxInt` canonicalized to `0`). Requires `a.len <= W` and `b.len <= W`.
+pub fn mulModBpowMinus1(
+    allocator: memory.Allocator,
+    rp: []Limb,
+    a: []const Limb,
+    b: []const Limb,
+) memory.Allocator.Error!void {
+    const W = rp.len;
+    std.debug.assert(a.len >= 1 and b.len >= 1 and a.len <= W and b.len <= W);
+    const p = chooseWrapParams(a.len, b.len, W);
+    const stride = p.L + 1;
+    const total = 2 * p.K * stride + 6 * stride + 2 * p.L;
+    const mem = try memory.allocLimbs(allocator, total);
+    defer memory.freeLimbs(allocator, mem);
+
+    var off: usize = 0;
+    const buf_a = mem[off .. off + p.K * stride];
+    off += p.K * stride;
+    const buf_b = mem[off .. off + p.K * stride];
+    off += p.K * stride;
+    var tmps: [6][]Limb = undefined;
+    for (0..6) |i| {
+        tmps[i] = mem[off .. off + stride];
+        off += stride;
+    }
+    const prod_buf = mem[off .. off + 2 * p.L];
+
+    packChunks(buf_a, a, p.K, p.m, p.L);
+    packChunks(buf_b, b, p.K, p.m, p.L);
+
+    const tile = chooseL1Tile(p.K, p.L, true);
+    fftForwardDifOuter(buf_a, p.K, p.L, p.ka, tile, &tmps);
+    fftForwardDifOuter(buf_b, p.K, p.L, p.kb, tile, &tmps);
+
+    var blk: usize = 0;
+    while (blk < p.K) : (blk += tile) {
+        const sub_a = buf_a[blk * stride .. (blk + tile) * stride];
+        const sub_b = buf_b[blk * stride .. (blk + tile) * stride];
+        fftForwardDifTile(sub_a, tile, p.L, &tmps);
+        fftForwardDifTile(sub_b, tile, p.L, &tmps);
+        for (0..tile) |i| {
+            const ai = sub_a[i * stride .. (i + 1) * stride];
+            const bi = sub_b[i * stride .. (i + 1) * stride];
+            try fermatMul(allocator, ai, ai, bi, p.L, prod_buf);
+        }
+        fftInverseDitTile(sub_a, tile, p.L, &tmps);
+    }
+
+    fftInverseDitOuter(buf_a, p.K, p.L, tile, &tmps);
+
+    const inv_k_shift = 128 * p.L - @as(usize, p.k);
+    @memset(rp, 0);
+    for (0..p.K) |i| {
+        const xi = buf_a[i * stride .. (i + 1) * stride];
+        fermatMul2ExpDisjoint(tmps[0], xi, inv_k_shift, p.L);
+        std.debug.assert(tmps[0][p.L] == 0);
+        var clen = p.L;
+        while (clen > 0 and tmps[0][clen - 1] == 0) : (clen -= 1) {}
+        if (clen > 0) {
+            addModBpowMinus1(rp, i * p.m, tmps[0][0..clen]);
+        }
+    }
+
+    // Canonicalize B^W - 1 -> 0
+    var all_max = true;
+    for (rp) |v| {
+        if (v != std.math.maxInt(Limb)) {
+            all_max = false;
+            break;
+        }
+    }
+    if (all_max) @memset(rp, 0);
+}
+
 test "SSA Fermat ring arithmetic and FFT mul/sqr match schoolbook" {
     const alloc = std.testing.allocator;
     const max = std.math.maxInt(Limb);
@@ -1003,5 +1157,37 @@ test "SSA Fermat ring arithmetic and FFT mul/sqr match schoolbook" {
         const c = add_sub.addEqual(r2_ref[2500..7500], r2_ref[2500..7500], hi_prod);
         try std.testing.expectEqual(@as(Limb, 0), c);
         try std.testing.expectEqualSlices(Limb, r2_ref, r2_ssa);
+    }
+
+    // 4. Cyclic wrap-around mulModBpowMinus1 vs full product folded mod (B^W - 1)
+    {
+        const W = chooseWrapWidth(300);
+        const a = try alloc.alloc(Limb, 200);
+        defer alloc.free(a);
+        const b = try alloc.alloc(Limb, 250);
+        defer alloc.free(b);
+        const got = try alloc.alloc(Limb, W);
+        defer alloc.free(got);
+        const full = try alloc.alloc(Limb, 450);
+        defer alloc.free(full);
+        const exp = try alloc.alloc(Limb, W);
+        defer alloc.free(exp);
+
+        for (a) |*v| v.* = rnd.int(Limb);
+        for (b) |*v| v.* = rnd.int(Limb);
+        try mulModBpowMinus1(alloc, got, a, b);
+        _ = mul_base.mulBasecase(full, b, a);
+        @memset(exp, 0);
+        addModBpowMinus1(exp, 0, full);
+        try std.testing.expectEqualSlices(Limb, exp, got);
+
+        // Canonicalization: (B^W - 1) * 1 mod (B^W - 1) == 0
+        const all_ff = try alloc.alloc(Limb, W);
+        defer alloc.free(all_ff);
+        @memset(all_ff, max);
+        const one_l = [_]Limb{1};
+        try mulModBpowMinus1(alloc, got, all_ff, &one_l);
+        @memset(exp, 0);
+        try std.testing.expectEqualSlices(Limb, exp, got);
     }
 }

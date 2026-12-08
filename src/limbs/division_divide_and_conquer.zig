@@ -20,6 +20,7 @@ const memory = @import("../memory.zig");
 const thresholds = @import("thresholds.zig");
 const add_sub = @import("add_sub.zig");
 const mul = @import("multiplication.zig");
+const ssa = @import("schonhage_strassen.zig");
 const shift_bit = @import("shift_bit.zig");
 const div = @import("division.zig");
 
@@ -83,6 +84,23 @@ pub fn div2nBy1n(allocator: memory.Allocator, q: []Limb, r: []Limb, a: []const L
     const k = n / 2;
     var scratch: memory.ScratchBuffer(512) = .init(allocator);
     defer scratch.deinit();
+
+    // In the FFT regime (n >= 4096), recursive Burnikel-Ziegler suffers an extra O(log n)
+    // factor because M(n) ~ n log n. Inverting only the top half b[k..n] ONCE and computing
+    // each half-step remainder via cyclic wrap-around SSA mod (B^W - 1) keeps cost at ~2.5*M(n).
+    if (n >= 4096) {
+        const mem = try scratch.slice(6 * k);
+        const r_mid = mem[0 .. 2 * k];
+        const a_low = mem[2 * k .. 5 * k];
+        const inv_b1 = mem[5 * k .. 6 * k];
+        try invertApproximateNormalized(allocator, inv_b1, b[k..n]);
+        try div3nBy2nWrapPreinv(allocator, q[k..n], r_mid, a[k .. 4 * k], b, inv_b1);
+        @memcpy(a_low[0..k], a[0..k]);
+        @memcpy(a_low[k .. 3 * k], r_mid);
+        try div3nBy2nWrapPreinv(allocator, q[0..k], r, a_low, b, inv_b1);
+        return;
+    }
+
     const mem = try scratch.slice(5 * k);
     const r_mid = mem[0 .. 2 * k];
     const a_low = mem[2 * k .. 5 * k];
@@ -91,6 +109,112 @@ pub fn div2nBy1n(allocator: memory.Allocator, q: []Limb, r: []Limb, a: []const L
     @memcpy(a_low[0..k], a[0..k]);
     @memcpy(a_low[k .. 3 * k], r_mid);
     try div3nBy2n(allocator, q[0..k], r, a_low, b);
+}
+
+/// Half-reciprocal wrap-around `Div3n2n`: compute `(q[0..k], r[0..2*k]) = a[0..3*k] / b[0..2*k]`
+/// using precomputed `k`-limb reciprocal `inv_b1` of `b[k..2*k]` and cyclic SSA wrap-around
+/// multiplication `q * b mod (B^W - 1)` (eliminating separate `q*b1` and `q*b0` products).
+fn div3nBy2nWrapPreinv(
+    allocator: memory.Allocator,
+    q: []Limb,
+    r: []Limb,
+    a: []const Limb,
+    b: []const Limb,
+    inv_b1: []const Limb,
+) memory.Allocator.Error!void {
+    const k = q.len;
+    const n = 2 * k;
+    std.debug.assert(k >= 1 and r.len == n and a.len == 3 * k and b.len == n and inv_b1.len == k);
+    std.debug.assert(b[n - 1] >= (@as(Limb, 1) << 63));
+    std.debug.assert(shift_bit.compare(a[k .. 3 * k], b) < 0);
+
+    const a_top = a[n .. 3 * k];
+    const b_hi = b[k..n];
+    const W = ssa.chooseWrapWidth(n + 2);
+    std.debug.assert(W >= n + 2);
+
+    var scratch: memory.ScratchBuffer(512) = .init(allocator);
+    defer scratch.deinit();
+    const mem = try scratch.slice(k + 2 * W);
+    const q_tmp = mem[0..k];
+    const p_mod = mem[k .. k + W];
+    const diff = mem[k + W .. k + 2 * W];
+
+    // 1. Estimate q = floor((B^k + inv_b1) * a_top / B^k), clamped to B^k - 1 if a_top >= b_hi.
+    if (shift_bit.compare(a_top, b_hi) >= 0) {
+        @memset(q, std.math.maxInt(Limb));
+    } else {
+        try mul.mulHigh(allocator, q_tmp, a_top, inv_b1);
+        const qc = add_sub.addEqual(q, a_top, q_tmp);
+        std.debug.assert(qc == 0);
+    }
+
+    // 2. Compute p_mod = (q * b) mod (B^W - 1) in [0, B^W - 2].
+    try ssa.mulModBpowMinus1(allocator, p_mod, q, b);
+
+    // 3. Fold a[0..3*k] mod (B^W - 1) into diff[0..W] (strictly < B^W - 1).
+    if (a.len <= W) {
+        @memcpy(diff[0..a.len], a);
+        if (a.len < W) @memset(diff[a.len..W], 0);
+    } else {
+        @memcpy(diff, a[0..W]);
+        var rem_a = a[W..];
+        while (rem_a.len > 0) {
+            const take = @min(rem_a.len, W);
+            var c = add_sub.add(diff, diff, rem_a[0..take]);
+            while (c != 0) c = add_sub.addLimb(diff, diff, c);
+            rem_a = rem_a[take..];
+        }
+    }
+
+    // 4. diff = (a - q * b) mod (B^W - 1).
+    const br = add_sub.subEqual(diff, diff, p_mod);
+    if (br != 0) {
+        const br2 = add_sub.subLimb(diff, diff, 1);
+        std.debug.assert(br2 == 0);
+    }
+    var all_max = true;
+    for (diff) |v| {
+        if (v != std.math.maxInt(Limb)) {
+            all_max = false;
+            break;
+        }
+    }
+    if (all_max) @memset(diff, 0);
+
+    // 5a. Overshoot repair (at most 2 steps): diff_true < 0 wraps near B^W - 1 so diff[W - 1] != 0.
+    var steps: usize = 0;
+    while (diff[W - 1] != 0) {
+        steps += 1;
+        std.debug.assert(steps <= 2);
+        const qb = add_sub.subLimb(q, q, 1);
+        std.debug.assert(qb == 0);
+        const ac = add_sub.add(diff, diff, b);
+        if (ac != 0) {
+            var c2 = add_sub.addLimb(diff, diff, ac);
+            while (c2 != 0) c2 = add_sub.addLimb(diff, diff, c2);
+        } else if (diff[W - 1] == std.math.maxInt(Limb)) {
+            var is_zero_mod = true;
+            for (diff) |v| {
+                if (v != std.math.maxInt(Limb)) {
+                    is_zero_mod = false;
+                    break;
+                }
+            }
+            if (is_zero_mod) @memset(diff, 0);
+        }
+    }
+
+    // 5b. Undershoot repair: 0 <= diff < (4*k + 6)*b < B^(n + 1).
+    for (diff[n + 1 .. W]) |v| std.debug.assert(v == 0);
+    var r_hi: Limb = diff[n];
+    while (r_hi != 0 or shift_bit.compare(diff[0..n], b) >= 0) {
+        const sb = add_sub.subEqual(diff[0..n], diff[0..n], b);
+        r_hi -= sb;
+        const qa = add_sub.addLimb(q, q, 1);
+        std.debug.assert(qa == 0);
+    }
+    @memcpy(r, diff[0..n]);
 }
 
 /// Burnikel–Ziegler (1998) `Div3n2n`: compute `(q[0..k], r[0..2*k]) = a[0..3*k] / b[0..2*k]`.
@@ -787,5 +911,41 @@ test "invertApprNorm and divBarrettPreinv match Knuth D across sizes and extreme
         const c = add_sub.add(check, check, u_dc[0..dn]);
         try std.testing.expectEqual(@as(Limb, 0), c);
         try std.testing.expectEqualSlices(Limb, u_orig, check);
+    }
+
+    // Exercise half-reciprocal wrap-around div2nBy1n (n = 4096, div3nBy2nWrapPreinv)
+    // including random and overshoot (a_top == b_hi) cases.
+    {
+        const n: usize = 4096;
+        const a = try std.testing.allocator.alloc(Limb, 2 * n);
+        defer std.testing.allocator.free(a);
+        const b = try std.testing.allocator.alloc(Limb, n);
+        defer std.testing.allocator.free(b);
+        const q = try std.testing.allocator.alloc(Limb, n);
+        defer std.testing.allocator.free(q);
+        const r = try std.testing.allocator.alloc(Limb, n);
+        defer std.testing.allocator.free(r);
+        const check = try std.testing.allocator.alloc(Limb, 2 * n);
+        defer std.testing.allocator.free(check);
+
+        for (0..2) |mode| {
+            for (b) |*v| v.* = rnd.int(Limb);
+            b[n - 1] |= high_bit;
+            for (a) |*v| v.* = rnd.int(Limb);
+            if (mode == 1) {
+                // Force a_top == b_hi while keeping a[n..2*n] < b (exercises overshoot clamp + repair)
+                @memcpy(a[n + n / 2 .. 2 * n], b[n / 2 .. n]);
+                @memset(a[n .. n + n / 2], 0);
+                @memset(b[0 .. n / 2], std.math.maxInt(Limb));
+            } else if (shift_bit.compare(a[n .. 2 * n], b) >= 0) {
+                a[2 * n - 1] = b[n - 1] - 1;
+            }
+            try div2nBy1n(std.testing.allocator, q, r, a, b);
+            try std.testing.expect(shift_bit.compare(r, b) < 0);
+            try mul.mulEqual(std.testing.allocator, check, q, b);
+            const c = add_sub.add(check, check, r);
+            try std.testing.expectEqual(@as(Limb, 0), c);
+            try std.testing.expectEqualSlices(Limb, a, check);
+        }
     }
 }

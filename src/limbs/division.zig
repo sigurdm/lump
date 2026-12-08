@@ -668,7 +668,7 @@ pub fn exactDivQuotient(allocator: memory.Allocator, qp: []Limb, np: []const Lim
     // Jebelean bidirectional exact division for large balanced quotients:
     // Splits q into bottom ql limbs (exact Hensel mod B^(ql+1)) + top qh limbs (truncated tdivQr
     // on top (qh + 2) limbs of d_odd, exact within {0, +1}, reconciled by the 1 overlap limb).
-    if (qn >= 64 and qn <= dn_odd) {
+    if (qn >= 64 and qn <= dn_odd + 1 and (qn - qn / 2) + 2 <= dn_odd) {
         const ql = qn / 2;
         const qh = qn - ql;
         const k = qh + 2; // <= qn <= dn_odd since ql >= 32 >= 2

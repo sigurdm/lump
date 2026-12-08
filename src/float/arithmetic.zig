@@ -246,7 +246,7 @@ pub fn div(allocator: Allocator, rop: *MpfStruct, op1: *const MpfStruct, op2: *c
         return;
     }
 
-    const p_need = core.allocationCount(rop) + 1;
+    const p_need: usize = @intCast(rop._mp_prec);
     const a_full = core.limbsConst(op1);
     const b_full = core.limbsConst(op2);
     const a = if (a_full.len > p_need + 1) a_full[a_full.len - (p_need + 1) ..] else a_full;
@@ -312,12 +312,16 @@ pub fn sqrt(allocator: Allocator, rop: *MpfStruct, op: *const MpfStruct) Allocat
         return;
     }
 
-    const p_need = core.allocationCount(rop) + 1;
-    const a = core.limbsConst(op);
+    // `_mp_prec = ceil(bits/64) + 1` already carries a full guard limb beyond requested bit precision.
+    const p_need: usize = @intCast(rop._mp_prec);
+    const a_full = core.limbsConst(op);
+    const max_in = 2 * p_need;
+    const a = if (a_full.len > max_in) a_full[a_full.len - max_in ..] else a_full;
     const exp_i64: i64 = op._mp_exp;
     var target = @max(a.len, 2 * p_need);
     if (((exp_i64 - @as(i64, @intCast(target))) & 1) != 0) {
-        target += 1;
+        target -= 1;
+        if (target < a.len) target += 2;
     }
     const pad = target - a.len;
     const root_n = (target + 1) / 2;

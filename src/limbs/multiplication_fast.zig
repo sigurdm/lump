@@ -1607,6 +1607,16 @@ pub fn mulLow(allocator: memory.Allocator, rp: []Limb, a: []const Limb, b: []con
         }
         return;
     }
+    if (n >= 1024) {
+        // In Toom-6h / SSA regimes (exponent <= 1.33), Mulders 0.7^a + 2*0.3^a > 1,
+        // so a single full product is faster than recursive short multiplication.
+        var sc: memory.ScratchBuffer(512) = .init(allocator);
+        defer sc.deinit();
+        const prod = try sc.slice(2 * n);
+        try mulEqualDispatch(allocator, prod, a, b);
+        @memcpy(rp, prod[0..n]);
+        return;
+    }
     const k: usize = (n * 7) / 10;
     const h: usize = n - k;
     var sc: memory.ScratchBuffer(512) = .init(allocator);
@@ -1643,6 +1653,15 @@ pub fn mulHigh(allocator: memory.Allocator, rp: []Limb, a: []const Limb, b: []co
         var full: [2 * thresholds.mul_karatsuba_min]Limb = undefined;
         _ = mul.mulBasecase(full[0 .. 2 * n], a, b);
         @memcpy(rp, full[n .. 2 * n]);
+        return;
+    }
+    if (n >= 1024) {
+        // In Toom-6h / SSA regimes, full product beats Mulders recursion and gives zero error.
+        var sc: memory.ScratchBuffer(512) = .init(allocator);
+        defer sc.deinit();
+        const prod = try sc.slice(2 * n);
+        try mulEqualDispatch(allocator, prod, a, b);
+        @memcpy(rp, prod[n .. 2 * n]);
         return;
     }
     const k: usize = (n * 7) / 10;
@@ -1685,10 +1704,23 @@ pub fn invertModBasePower(allocator: memory.Allocator, inv: []Limb, m: []const L
     const err_buf = mem[2 * n .. 3 * n];
     const corr = mem[3 * n .. 4 * n];
 
+    // Walk doubling schedule backwards from n -> ceil(n/2) -> ... -> 1 so odd sizes
+    // (e.g. n = 513 or 1025) never waste a full-size doubling step on a 1-limb tail.
+    var sched: [64]usize = undefined;
+    var s_cnt: usize = 0;
+    var w: usize = n;
+    while (w > 1) {
+        sched[s_cnt] = w;
+        s_cnt += 1;
+        w = (w + 1) / 2;
+    }
+
     var k: usize = 1;
-    while (k < n) {
-        const next_k = @min(2 * k, n);
-        const d = next_k - k; // 1 <= d <= k <= half_cap
+    var si: usize = s_cnt;
+    while (si > 0) {
+        si -= 1;
+        const next_k = sched[si];
+        const d = next_k - k; // 1 <= d <= k
         // (m[0..k] + m[k..next_k]*B^k) * inv[0..k] mod B^next_k = 1 + e * B^k
         try mulEqualDispatch(allocator, prod[0 .. 2 * k], m[0..k], inv[0..k]);
         try mulLow(allocator, err_buf[0..d], m[k..next_k], inv[0..d]);

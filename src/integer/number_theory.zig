@@ -1892,64 +1892,139 @@ pub fn binomialU64(allocator: memory.Allocator, rop: *MpzStruct, n_in: *const Mp
     }
 }
 
+/// Compile-time table of single-limb Fibonacci numbers `F_0 .. F_93` (`F_93 < 2^64 < F_94`).
+const FIB_U64_TABLE: [94]u64 = blk: {
+    var tbl: [94]u64 = undefined;
+    tbl[0] = 0;
+    tbl[1] = 1;
+    for (2..94) |i| {
+        tbl[i] = tbl[i - 1] + tbl[i - 2];
+    }
+    break :blk tbl;
+};
+
 /// Compute consecutive Fibonacci pair `(fn_out, fn1_out) = (F_n, F_{n-1})` (`mpz_fib2_ui`)
-/// via MSB-to-LSB fast doubling: `F_{2k} = F_k * (F_k + 2*F_{k-1})`, `F_{2k-1} = F_k^2 + F_{k-1}^2`
-/// (Dijkstra EWD654, 1978; Takahashi 2000). Convention for `n == 0`: `(F_0 = 0, F_{-1} = 1)`.
+/// via Takahashi's 2-squaring MSB-to-LSB fast doubling:
+///   `A = F_k^2`, `B = F_{k-1}^2`,
+///   `F_{2k-1} = A + B`, `F_{2k} = 3*A - 2*B + 2*(-1)^k`, `F_{2k+1} = F_{2k} + F_{2k-1}`
+/// (Takahashi 2000; zero full multiplications per doubling step, seeded directly from `FIB_U64_TABLE`).
+/// Convention for `n == 0`: `(F_0 = 0, F_{-1} = 1)`.
 pub fn fibonacci2U64(allocator: memory.Allocator, fn_out: *MpzStruct, fn1_out: *MpzStruct, n: u64) memory.Allocator.Error!void {
     if (n == 0) {
         fn_out._mp_size = 0;
         try init_set.setU64(allocator, fn1_out, 1);
         return;
     }
-
-    var fk: MpzStruct = undefined;
-    try init_set.initSetU64(allocator, &fk, 0);
-    defer init_set.clear(allocator, &fk);
-    var fk1: MpzStruct = undefined;
-    try init_set.initSetU64(allocator, &fk1, 1);
-    defer init_set.clear(allocator, &fk1);
-    var a: MpzStruct = undefined;
-    init_set.init(&a);
-    defer init_set.clear(allocator, &a);
-    var b: MpzStruct = undefined;
-    init_set.init(&b);
-    defer init_set.clear(allocator, &b);
-    var t: MpzStruct = undefined;
-    init_set.init(&t);
-    defer init_set.clear(allocator, &t);
-
-    const bits: usize = 64 - @as(usize, @clz(n));
-    var bit_idx: usize = bits;
-    while (bit_idx > 0) {
-        bit_idx -= 1;
-        // f_2k = fk * (fk + 2*fk1), f_{2k-1} = fk^2 + fk1^2
-        try arith.mul2Exp(allocator, &t, &fk1, 1);
-        try arith.add(allocator, &t, &t, &fk);
-        try arith.mul(allocator, &a, &fk, &t); // f_2k
-
-        try arith.mul(allocator, &t, &fk, &fk);
-        try arith.mul(allocator, &b, &fk1, &fk1);
-        try arith.add(allocator, &b, &t, &b); // f_{2k-1}
-
-        if (((n >> @intCast(bit_idx)) & 1) != 0) {
-            try arith.add(allocator, &fk, &a, &b);
-            try init_set.set(allocator, &fk1, &a);
-        } else {
-            try init_set.set(allocator, &fk, &a);
-            try init_set.set(allocator, &fk1, &b);
-        }
+    if (n <= 93) {
+        try init_set.setU64(allocator, fn_out, FIB_U64_TABLE[@intCast(n)]);
+        try init_set.setU64(allocator, fn1_out, FIB_U64_TABLE[@intCast(n - 1)]);
+        return;
     }
 
-    try init_set.set(allocator, fn_out, &fk);
-    try init_set.set(allocator, fn1_out, &fk1);
+    // Shift n right to find the largest prefix <= 93 (in 47..93), seeding in O(1).
+    var shift: u6 = 0;
+    var prefix: u64 = n;
+    while (prefix > 93) {
+        prefix >>= 1;
+        shift += 1;
+    }
+
+    var fk: MpzStruct = undefined;
+    try init_set.initSetU64(allocator, &fk, FIB_U64_TABLE[@intCast(prefix)]);
+    defer init_set.clear(allocator, &fk);
+    var fk1: MpzStruct = undefined;
+    try init_set.initSetU64(allocator, &fk1, FIB_U64_TABLE[@intCast(prefix - 1)]);
+    defer init_set.clear(allocator, &fk1);
+    var sq_k: MpzStruct = undefined;
+    init_set.init(&sq_k);
+    defer init_set.clear(allocator, &sq_k);
+    var sq_k1: MpzStruct = undefined;
+    init_set.init(&sq_k1);
+    defer init_set.clear(allocator, &sq_k1);
+    var f2k: MpzStruct = undefined;
+    init_set.init(&f2k);
+    defer init_set.clear(allocator, &f2k);
+    var f2k1: MpzStruct = undefined;
+    init_set.init(&f2k1);
+    defer init_set.clear(allocator, &f2k1);
+
+    var k_odd: bool = (prefix & 1) != 0;
+    var bit_idx: usize = shift;
+    while (bit_idx > 0) {
+        bit_idx -= 1;
+        // 2 squarings only: sq_k = F_k^2, sq_k1 = F_{k-1}^2
+        try arith.mul(allocator, &sq_k, &fk, &fk);
+        try arith.mul(allocator, &sq_k1, &fk1, &fk1);
+
+        // f2k1 = F_{2k-1} = A + B
+        try arith.add(allocator, &f2k1, &sq_k, &sq_k1);
+
+        // f2k = F_{2k} = 3*A - 2*B + 2*(-1)^k = 2*(A - B) + A +/- 2
+        try arith.sub(allocator, &f2k, &sq_k, &sq_k1);
+        try arith.mul2Exp(allocator, &f2k, &f2k, 1);
+        try arith.add(allocator, &f2k, &f2k, &sq_k);
+        if (k_odd) {
+            try arith.subU64(allocator, &f2k, &f2k, 2);
+        } else {
+            try arith.addU64(allocator, &f2k, &f2k, 2);
+        }
+
+        const next_odd = ((n >> @intCast(bit_idx)) & 1) != 0;
+        if (next_odd) {
+            // (F_{2k+1}, F_{2k}) = (f2k + f2k1, f2k)
+            try arith.add(allocator, &fk, &f2k, &f2k1);
+            init_set.swap(&fk1, &f2k);
+        } else {
+            // (F_{2k}, F_{2k-1})
+            init_set.swap(&fk, &f2k);
+            init_set.swap(&fk1, &f2k1);
+        }
+        k_odd = next_odd;
+    }
+
+    init_set.swap(fn_out, &fk);
+    init_set.swap(fn1_out, &fk1);
 }
 
 /// Compute single Fibonacci number `fn_out = F_n` (`mpz_fib_ui`).
+/// Uses `fibonacci2U64(n >> 1)` followed by a single multiplication for the final (largest) step:
+/// - `n = 2k`: `F_{2k} = F_k * (F_k + 2*F_{k-1})`
+/// - `n = 2k + 1`: `F_{2k+1} = (2*F_k + F_{k-1}) * (2*F_k - F_{k-1}) + 2*(-1)^k`.
 pub fn fibonacciU64(allocator: memory.Allocator, fn_out: *MpzStruct, n: u64) memory.Allocator.Error!void {
-    var fn1: MpzStruct = undefined;
-    init_set.init(&fn1);
-    defer init_set.clear(allocator, &fn1);
-    try fibonacci2U64(allocator, fn_out, &fn1, n);
+    if (n <= 93) {
+        try init_set.setU64(allocator, fn_out, FIB_U64_TABLE[@intCast(n)]);
+        return;
+    }
+    const k: u64 = n >> 1;
+    var fk: MpzStruct = undefined;
+    var fk1: MpzStruct = undefined;
+    var t1: MpzStruct = undefined;
+    var t2: MpzStruct = undefined;
+    init_set.init(&fk);
+    defer init_set.clear(allocator, &fk);
+    init_set.init(&fk1);
+    defer init_set.clear(allocator, &fk1);
+    init_set.init(&t1);
+    defer init_set.clear(allocator, &t1);
+    init_set.init(&t2);
+    defer init_set.clear(allocator, &t2);
+
+    try fibonacci2U64(allocator, &fk, &fk1, k);
+    if ((n & 1) == 0) {
+        try arith.mul2Exp(allocator, &t1, &fk1, 1);
+        try arith.add(allocator, &t1, &t1, &fk);
+        try arith.mul(allocator, fn_out, &fk, &t1);
+    } else {
+        try arith.mul2Exp(allocator, &t1, &fk, 1);
+        try arith.sub(allocator, &t2, &t1, &fk1);
+        try arith.add(allocator, &t1, &t1, &fk1);
+        try arith.mul(allocator, fn_out, &t1, &t2);
+        if ((k & 1) != 0) {
+            try arith.subU64(allocator, fn_out, fn_out, 2);
+        } else {
+            try arith.addU64(allocator, fn_out, fn_out, 2);
+        }
+    }
 }
 
 /// Compute consecutive Lucas pair `(ln_out, ln1_out) = (L_n, L_{n-1})` (`mpz_lucnum2_ui`)

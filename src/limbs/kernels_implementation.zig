@@ -397,6 +397,65 @@ pub fn squareBasecase(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize) 
         rp[1] = @truncate(p >> 64);
         return;
     }
+    if (n <= 4) {
+        // Fully register-resident squaring for 2..4 limbs (128..256-bit ECC):
+        // computes off-diagonal sum, doubles, adds diagonal squares, and writes rp once.
+        if (n == 2) {
+            const a0 = s1[0];
+            const a1 = s1[1];
+            const d0: DoubleLimb = @as(DoubleLimb, a0) * a0;
+            const d1: DoubleLimb = @as(DoubleLimb, a1) * a1;
+            const m01: DoubleLimb = @as(DoubleLimb, a0) * a1;
+            const c0: u256 = @as(u256, d0) + (@as(u256, m01) << 65) + (@as(u256, d1) << 128);
+            const out: [4]Limb = @bitCast(c0);
+            rp[0] = out[0];
+            rp[1] = out[1];
+            rp[2] = out[2];
+            rp[3] = out[3];
+            return;
+        }
+        if (n == 3) {
+            const a0 = s1[0];
+            const a1 = s1[1];
+            const a2 = s1[2];
+            const p01: DoubleLimb = @as(DoubleLimb, a0) * a1;
+            const p02: DoubleLimb = @as(DoubleLimb, a0) * a2;
+            const p12: DoubleLimb = @as(DoubleLimb, a1) * a2;
+            const off: u256 = @as(u256, p01) + (@as(u256, p02) << 64) + (@as(u256, p12) << 128);
+            const d0: DoubleLimb = @as(DoubleLimb, a0) * a0;
+            const d1: DoubleLimb = @as(DoubleLimb, a1) * a1;
+            const d2: DoubleLimb = @as(DoubleLimb, a2) * a2;
+            const s0: u384 = @as(u384, d0) + (@as(u384, d1) << 128) + (@as(u384, d2) << 256) + (@as(u384, off) << 65);
+            const out: [6]Limb = @bitCast(s0);
+            inline for (0..6) |k| rp[k] = out[k];
+            return;
+        }
+        // n == 4 (256-bit ECC)
+        const a0 = s1[0];
+        const a1 = s1[1];
+        const a2 = s1[2];
+        const a3 = s1[3];
+        const p01: DoubleLimb = @as(DoubleLimb, a0) * a1;
+        const p02: DoubleLimb = @as(DoubleLimb, a0) * a2;
+        const p03: DoubleLimb = @as(DoubleLimb, a0) * a3;
+        const p12: DoubleLimb = @as(DoubleLimb, a1) * a2;
+        const p13: DoubleLimb = @as(DoubleLimb, a1) * a3;
+        const p23: DoubleLimb = @as(DoubleLimb, a2) * a3;
+
+        const w01: u256 = @as(u256, p01) + (@as(u256, p02) << 64) + (@as(u256, p03) << 128);
+        const w12: u256 = @as(u256, p12) + (@as(u256, p13) << 64) + (@as(u256, p23) << 128);
+        const off: u384 = @as(u384, w01) + (@as(u384, w12) << 128);
+
+        const d0: DoubleLimb = @as(DoubleLimb, a0) * a0;
+        const d1: DoubleLimb = @as(DoubleLimb, a1) * a1;
+        const d2: DoubleLimb = @as(DoubleLimb, a2) * a2;
+        const d3: DoubleLimb = @as(DoubleLimb, a3) * a3;
+        const diag: u512 = @as(u512, d0) | (@as(u512, d1) << 128) | (@as(u512, d2) << 256) | (@as(u512, d3) << 384);
+        const total: u512 = diag + (@as(u512, off) << 65);
+        const out: [8]Limb = @bitCast(total);
+        inline for (0..8) |k| rp[k] = out[k];
+        return;
+    }
 
     // Off-diagonal sum S_off <= (B^2n - B^n*(B+1) + B)/(B+1) < B^(2n-1) fits in rp[1..2n-1].
     // Row 0 initializes rp[1..n+1]; 4-row and 2-row blocks extend initialized top cleanly without @memset.

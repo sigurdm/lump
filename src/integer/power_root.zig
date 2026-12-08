@@ -878,8 +878,13 @@ fn rootImpl(allocator: Allocator, root_out: *MpzStruct, rem_out: ?*MpzStruct, op
     const q_exp: usize = exp_u / n_usize;
     const r_exp: usize = exp_u % n_usize;
     const target_bits: usize = q_exp + 1;
-    const b_init: usize = @min(target_bits, 44);
-    const margin: usize = @min(b_init / 2, @as(usize, 64 - @clz(n)) + 4);
+    // When remainder is not requested (`mpz_root`), append `guard_bits = 16` fractional bits
+    // to the precision-doubling target (solving (u * 2^(n*16))^(1/n)). With error < 2 ULP,
+    // any fractional part in [4, 0xFFFB] proves floor(u^(1/n)) exact and non-power with zero x^n check!
+    const guard_bits: usize = if (rem_out == null and target_bits >= 64 and n <= 16) 16 else 0;
+    const work_target: usize = target_bits + guard_bits;
+    const b_init: usize = @min(work_target, 44);
+    const margin: usize = @min(b_init / 2, @as(usize, 64 - @clz(n)) + 6);
 
     // Extract top 53 bits of u as m_f64 in [1.0, 2.0)
     const ul = core.limbsConst(&u);
@@ -905,55 +910,104 @@ fn rootImpl(allocator: Allocator, root_out: *MpzStruct, rem_out: ?*MpzStruct, op
         @intFromFloat(raw_seed_f);
     try init_set.setU64(allocator, &x, seed_u64);
 
-    // Build doubling schedule backwards from target_bits down to b_init
+    // Build doubling schedule backwards from work_target down to b_init
     var sched: [64]usize = undefined;
     var s_cnt: usize = 0;
-    var b_walk: usize = target_bits;
+    var b_walk: usize = work_target;
     while (b_walk > b_init) {
         sched[s_cnt] = b_walk;
         s_cnt += 1;
         b_walk = @max(b_init, (b_walk + margin + 1) / 2);
     }
 
+    const u_guard_lshift: usize = guard_bits * n_usize;
     var cur_b: usize = b_init;
     var si: usize = s_cnt;
     while (si > 0) {
         si -= 1;
         const next_b = sched[si];
         const delta = next_b - cur_b;
-        try arith.mul2Exp(allocator, &x, &x, delta);
+        const u_base_shift = (work_target - next_b) * n_usize;
 
-        const u_shift = (target_bits - next_b) * n_usize;
-        const u_ref: *const MpzStruct = if (u_shift == 0) &u else blk: {
-            try div.divTruncating2Exp(allocator, &u_trunc, &u, u_shift);
+        // First Newton iteration exploits X = x * 2^delta:
+        // floor(u_ref / (x * 2^delta)^(n-1)) == floor((u_ref >> ((n-1)*delta)) / x^(n-1)),
+        // halving operand sizes for both x^(n-1) and the division (~4x faster!).
+        if (n == 3) {
+            try arith.mul(allocator, &x_pm1, &x, &x);
+        } else {
+            try powU64(allocator, &x_pm1, &x, n - 1);
+        }
+        const u_div_shift = u_base_shift + (n_usize - 1) * delta;
+        const u_div_ref: *const MpzStruct = if (u_div_shift == u_guard_lshift) &u else if (u_div_shift > u_guard_lshift) blk: {
+            try div.divTruncating2Exp(allocator, &u_trunc, &u, u_div_shift - u_guard_lshift);
+            break :blk &u_trunc;
+        } else blk: {
+            try arith.mul2Exp(allocator, &u_trunc, &u, u_guard_lshift - u_div_shift);
             break :blk &u_trunc;
         };
-
-        // Quadratic convergence loses ~log2(n) bits per step, so large n requires iterating
-        // at each doubling level until iterates stabilize monotonically (iter >= 1 and x_next >= x).
-        var iter: usize = 0;
-        const max_iters: usize = 32;
-        while (iter < max_iters) : (iter += 1) {
-            try powU64(allocator, &x_pm1, &x, n - 1);
-            try div.divTruncating(allocator, &q, u_ref, &x_pm1);
-            try arith.mulU64(allocator, &x_next, &x, n - 1);
-            try arith.add(allocator, &x_next, &x_next, &q);
+        try div.divTruncating(allocator, &q, u_div_ref, &x_pm1);
+        try arith.mul2Exp(allocator, &x, &x, delta);
+        try arith.mulU64(allocator, &x_next, &x, n - 1);
+        try arith.add(allocator, &x_next, &x_next, &q);
+        {
             const xnl = core.limbsMutable(&x_next);
             if (xnl.len > 0) {
                 _ = limbs_div.divRemLimb(xnl.ptr, 0, xnl, n);
                 core.normalize(&x_next, xnl.len, false);
             }
-            const cmp_prev = arith.compare(&x_next, &x);
-            init_set.swap(&x, &x_next);
-            if (n <= 4 and cur_b >= 20) break;
-            if (iter >= 1 and cmp_prev >= 0) break;
+        }
+        init_set.swap(&x, &x_next);
+
+        if (!(n <= 4 and cur_b >= 20)) {
+            const u_ref: *const MpzStruct = if (u_base_shift == u_guard_lshift) &u else if (u_base_shift > u_guard_lshift) blk: {
+                try div.divTruncating2Exp(allocator, &u_trunc, &u, u_base_shift - u_guard_lshift);
+                break :blk &u_trunc;
+            } else blk: {
+                try arith.mul2Exp(allocator, &u_trunc, &u, u_guard_lshift - u_base_shift);
+                break :blk &u_trunc;
+            };
+            var iter: usize = 1;
+            const max_iters: usize = 32;
+            while (iter < max_iters) : (iter += 1) {
+                if (n == 3) {
+                    try arith.mul(allocator, &x_pm1, &x, &x);
+                } else {
+                    try powU64(allocator, &x_pm1, &x, n - 1);
+                }
+                try div.divTruncating(allocator, &q, u_ref, &x_pm1);
+                try arith.mulU64(allocator, &x_next, &x, n - 1);
+                try arith.add(allocator, &x_next, &x_next, &q);
+                const xnl = core.limbsMutable(&x_next);
+                if (xnl.len > 0) {
+                    _ = limbs_div.divRemLimb(xnl.ptr, 0, xnl, n);
+                    core.normalize(&x_next, xnl.len, false);
+                }
+                const cmp_prev = arith.compare(&x_next, &x);
+                init_set.swap(&x, &x_next);
+                if (cmp_prev >= 0) break;
+            }
         }
         cur_b = next_b;
     }
 
-    // Exact full-precision verification and Newton fallback:
-    // Compute x_pm1 = x^(n-1) and x_pow = x_pm1 * x (= x^n).
-    try powU64(allocator, &x_pm1, &x, n - 1);
+    if (guard_bits > 0) {
+        const xl = core.limbsConst(&x);
+        const frac: Limb = if (xl.len > 0) (xl[0] & 0xFFFF) else 0;
+        try div.divTruncating2Exp(allocator, &x, &x, guard_bits);
+        if (frac >= 4 and frac <= 0xFFFB) {
+            // Strictly away from integer boundary (|y - 2^16*u^(1/n)| < 2): floor is exact & non-power.
+            try init_set.set(allocator, root_out, &x);
+            if (neg and root_out._mp_size > 0) root_out._mp_size = -root_out._mp_size;
+            return false;
+        }
+    }
+
+    // Exact full-precision verification and O(n) +-1 certification (avoiding redundant division):
+    if (n == 3) {
+        try arith.mul(allocator, &x_pm1, &x, &x);
+    } else {
+        try powU64(allocator, &x_pm1, &x, n - 1);
+    }
     try arith.mul(allocator, &x_pow, &x_pm1, &x);
 
     const cmp_init = arith.compare(&x_pow, &u);
@@ -963,6 +1017,27 @@ fn rootImpl(allocator: Allocator, root_out: *MpzStruct, rem_out: ?*MpzStruct, op
         // Fast certification: (x + 1)^n - x^n > n * x^(n - 1).
         try arith.mulU64(allocator, &x_next, &x_pm1, n);
         if (arith.compare(&q, &x_next) < 0) {
+            certified = true;
+        } else if (n == 3) {
+            // Exact cube-root step: (x + 1)^3 - x^3 = 3*x^2 + 3*x + 1.
+            try arith.mulU64(allocator, &u_trunc, &x, 3);
+            try arith.add(allocator, &x_next, &x_next, &u_trunc);
+            try arith.addU64(allocator, &x_next, &x_next, 1);
+            if (arith.compare(&q, &x_next) < 0) {
+                certified = true;
+            }
+        }
+    } else if (n == 3 and arith.compareU64(&x, 1) > 0) {
+        // Common +1 overshoot on cube root: x^3 - (x - 1)^3 = 3*x^2 - 3*x + 1.
+        // If x^3 - u <= 3*x^2 - 3*x + 1, then (x - 1)^3 <= u < x^3 without any division.
+        try arith.sub(allocator, &q, &x_pow, &u);
+        try arith.mulU64(allocator, &x_next, &x_pm1, 3);
+        try arith.mulU64(allocator, &u_trunc, &x, 3);
+        try arith.sub(allocator, &x_next, &x_next, &u_trunc);
+        try arith.addU64(allocator, &x_next, &x_next, 1);
+        if (arith.compare(&q, &x_next) <= 0) {
+            try arith.sub(allocator, &q, &x_next, &q);
+            try arith.subU64(allocator, &x, &x, 1);
             certified = true;
         }
     }
@@ -983,7 +1058,11 @@ fn rootImpl(allocator: Allocator, root_out: *MpzStruct, rem_out: ?*MpzStruct, op
             if (x_is_upper and arith.compare(&x_next, &x) >= 0) break;
             init_set.swap(&x, &x_next);
             x_is_upper = true;
-            try powU64(allocator, &x_pm1, &x, n - 1);
+            if (n == 3) {
+                try arith.mul(allocator, &x_pm1, &x, &x);
+            } else {
+                try powU64(allocator, &x_pm1, &x, n - 1);
+            }
         }
         try arith.mul(allocator, &x_pow, &x_pm1, &x);
         try arith.sub(allocator, &q, &u, &x_pow);
@@ -1537,4 +1616,48 @@ test "rootrem large degree n=500 and n=1500 multi-iteration Newton convergence" 
         try std.testing.expectEqual(@as(c_int, 0), arith.compare(&r, &xm1));
         try std.testing.expect(rem._mp_size > 0);
     }
+}
+
+test "root guard-bit fast path and exact cube-root +-1 boundaries" {
+    const allocator = std.testing.allocator;
+    var x: MpzStruct = undefined;
+    var xm1: MpzStruct = undefined;
+    var p: MpzStruct = undefined;
+    var r: MpzStruct = undefined;
+    init_set.init(&x);
+    init_set.init(&xm1);
+    init_set.init(&p);
+    init_set.init(&r);
+    defer init_set.clear(allocator, &x);
+    defer init_set.clear(allocator, &xm1);
+    defer init_set.clear(allocator, &p);
+    defer init_set.clear(allocator, &r);
+
+    // 4-limb root (> 64 bits -> activates guard_bits = 16 fast path in root())
+    try core.setMagnitude(allocator, &x, &.{ 0x1122334455667788, 0x99aabbccddeeff00, 0xfedcba9876543210, 0x123456789abcdef1 }, false);
+    try arith.subU64(allocator, &xm1, &x, 1);
+    try powU64(allocator, &p, &x, 3);
+
+    // Exact cube (hits frac near 0 fallback)
+    try std.testing.expect(try root(allocator, &r, &p, 3));
+    try std.testing.expectEqual(@as(c_int, 0), arith.compare(&r, &x));
+
+    // x^3 - 1 (hits frac near 0xFFFF fallback + algebraic -1 certification)
+    try arith.subU64(allocator, &p, &p, 1);
+    try std.testing.expect(!(try root(allocator, &r, &p, 3)));
+    try std.testing.expectEqual(@as(c_int, 0), arith.compare(&r, &xm1));
+
+    // x^3 + 1 (hits frac near 0 fallback)
+    try arith.addU64(allocator, &p, &p, 2);
+    try std.testing.expect(!(try root(allocator, &r, &p, 3)));
+    try std.testing.expectEqual(@as(c_int, 0), arith.compare(&r, &x));
+
+    // Midpoint (x^3 + x^2 -> hits guard-bit fast exit directly!)
+    var x2: MpzStruct = undefined;
+    init_set.init(&x2);
+    defer init_set.clear(allocator, &x2);
+    try arith.mul(allocator, &x2, &x, &x);
+    try arith.add(allocator, &p, &p, &x2);
+    try std.testing.expect(!(try root(allocator, &r, &p, 3)));
+    try std.testing.expectEqual(@as(c_int, 0), arith.compare(&r, &x));
 }
