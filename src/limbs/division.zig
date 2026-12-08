@@ -430,6 +430,82 @@ pub fn divQuotientNormalizedApprox(qp: []Limb, u: []Limb, d: []const Limb) void 
     }
 }
 
+/// Register-resident streaming 2-limb division (`mpn_tdiv_qr` with `dn == 2`, `nn >= 2`).
+/// Keeps the 2-limb normalized remainder `(r1, r0)` strictly in registers while streaming
+/// `np` from MSW to LSW, eliminating the scratch copy, `malloc`, and store-forwarding stalls.
+fn divRemTwoLimbs(qp: [*]Limb, rp: [*]Limb, np: []const Limb, d_lo: Limb, d_hi: Limb) void {
+    const nn = np.len;
+    std.debug.assert(nn >= 2 and d_hi != 0);
+    const shift: u6 = @intCast(@clz(d_hi));
+
+    if (shift == 0) {
+        const d1 = d_hi;
+        const d0 = d_lo;
+        const inv2 = invertTwoLimbs(d1, d0);
+        var r1 = np[nn - 1];
+        var r0 = np[nn - 2];
+        if (r1 > d1 or (r1 == d1 and r0 >= d0)) {
+            qp[nn - 2] = 1;
+            const sub0 = @subWithOverflow(r0, d0);
+            r0 = sub0[0];
+            r1 = r1 - d1 - sub0[1];
+        } else {
+            qp[nn - 2] = 0;
+        }
+        var j: usize = nn - 2;
+        while (j > 0) {
+            j -= 1;
+            const qr = div3By2(r1, r0, np[j], d1, d0, inv2);
+            qp[j] = qr.q;
+            r1 = qr.r1;
+            r0 = qr.r0;
+        }
+        rp[0] = r0;
+        rp[1] = r1;
+        return;
+    }
+
+    const rshift: u6 = @intCast(64 - @as(u7, shift));
+    const d1: Limb = (d_hi << shift) | (d_lo >> rshift);
+    const d0: Limb = d_lo << shift;
+    const inv2 = invertTwoLimbs(d1, d0);
+
+    var prev = np[nn - 1];
+    var r1: Limb = prev >> rshift;
+    const cur_top = np[nn - 2];
+    var r0: Limb = (prev << shift) | (cur_top >> rshift);
+    prev = cur_top;
+
+    var j: usize = nn - 2;
+    while (j > 0) {
+        const next_limb = np[j - 1];
+        const u_lo: Limb = (prev << shift) | (next_limb >> rshift);
+        const qr = div3By2(r1, r0, u_lo, d1, d0, inv2);
+        qp[j] = qr.q;
+        r1 = qr.r1;
+        r0 = qr.r0;
+        prev = next_limb;
+        j -= 1;
+    }
+    const qr0 = div3By2(r1, r0, prev << shift, d1, d0, inv2);
+    qp[0] = qr0.q;
+    rp[0] = (qr0.r0 >> shift) | (qr0.r1 << rshift);
+    rp[1] = qr0.r1 >> shift;
+}
+
+inline fn subMulSmallInline(u_slice: []Limb, d_slice: []const Limb, qhat: Limb) Limb {
+    var borrow: Limb = 0;
+    for (0..d_slice.len) |i| {
+        const prod: DoubleLimb = @as(DoubleLimb, d_slice[i]) * qhat + borrow;
+        const plo: Limb = @truncate(prod);
+        const phi: Limb = @truncate(prod >> 64);
+        const sub = @subWithOverflow(u_slice[i], plo);
+        u_slice[i] = sub[0];
+        borrow = phi + sub[1];
+    }
+    return borrow;
+}
+
 /// Normalized Knuth TAOCP Vol. 2 §4.3.1 Algorithm D multi-limb division inner loop with
 /// Möller–Granlund (2011, Algorithms 5 & 6) 3-by-2 reciprocal quotient estimation (`udiv3by2`).
 /// Each quotient limb `q_hat` is exact for the top 3-by-2 limbs (eliminating the `qhat * d2`
@@ -443,12 +519,21 @@ pub fn divBasecaseNormalized(qp: []Limb, u: []Limb, d_norm: []const Limb) void {
     const d0 = d_norm[dn - 2];
     const inv2 = invertTwoLimbs(d1, d0);
 
+    // Inline small subMul directly on AArch64 (dn <= 10) and tiny dn <= 4 elsewhere to avoid
+    // per-limb function call overhead on div_4 / div_8.
+    const inline_submul_max: usize = if (comptime builtin.cpu.arch == .aarch64) 10 else 4;
+
     var j: usize = qp.len;
     while (j > 0) {
         j -= 1;
         const uj2 = u[j + dn];
         const uj1 = u[j + dn - 1];
         const uj0 = u[j + dn - 2];
+
+        if (uj2 == 0 and uj1 < d1) {
+            qp[j] = 0;
+            continue;
+        }
 
         var qhat: Limb = undefined;
         if (uj2 == d1 and uj1 >= d0) {
@@ -467,7 +552,10 @@ pub fn divBasecaseNormalized(qp: []Limb, u: []Limb, d_norm: []const Limb) void {
             const qr = div3By2(uj2, uj1, uj0, d1, d0, inv2);
             qhat = qr.q;
             if (dn > 2) {
-                const br = mul.subMulLimb(u[j .. j + dn - 2], d_norm[0 .. dn - 2], qhat);
+                const br = if (dn <= inline_submul_max)
+                    subMulSmallInline(u[j .. j + dn - 2], d_norm[0 .. dn - 2], qhat)
+                else
+                    mul.subMulLimb(u[j .. j + dn - 2], d_norm[0 .. dn - 2], qhat);
                 const s0 = @subWithOverflow(qr.r0, br);
                 const s1 = @subWithOverflow(qr.r1, @as(Limb, s0[1]));
                 u[j + dn - 2] = s0[0];
@@ -504,6 +592,10 @@ pub fn divRem(allocator: memory.Allocator, qp: [*]Limb, rp: [*]Limb, qxn: usize,
 
     if (dn == 1) {
         rp[0] = divRemLimb(qp, 0, np, dp[0]);
+        return;
+    }
+    if (dn == 2) {
+        divRemTwoLimbs(qp, rp, np, dp[0], dp[1]);
         return;
     }
 
@@ -1480,5 +1572,58 @@ test "divQuotientNormalizedApprox matches exact divBasecaseNormalized within 1 U
         }
         try std.testing.expect(diff[0] <= 2);
         for (diff[1..]) |w| try std.testing.expectEqual(@as(Limb, 0), w);
+    }
+}
+
+test "divRemTwoLimbs streaming fast path exactness across normalized/unnormalized shifts and sizes" {
+    const alloc = std.testing.allocator;
+    const max = std.math.maxInt(Limb);
+    const hi_bit: Limb = @as(Limb, 1) << 63;
+    var prng = std.Random.DefaultPrng.init(0x2b4d6f8a0c1e3579);
+    const rnd = prng.random();
+
+    const sizes = [_]usize{ 2, 3, 4, 9, 64, 256 };
+    const divisors = [_][2]Limb{
+        .{ 0, 1 }, // shift = 63
+        .{ max, 1 }, // shift = 63, carry into d1
+        .{ 1, hi_bit }, // shift = 0
+        .{ max, max }, // shift = 0, max
+        .{ 0x123456789abcdef1, 0x0000000000004001 }, // mid shift
+        .{ 0xfedcba9876543210, 0x4000000000000001 }, // shift = 1 (bench_div_shape pattern)
+    };
+    for (sizes) |nn| {
+        const np = try alloc.alloc(Limb, nn);
+        defer alloc.free(np);
+        const qp = try alloc.alloc(Limb, nn - 1);
+        defer alloc.free(qp);
+        const prod = try alloc.alloc(Limb, nn + 1);
+        defer alloc.free(prod);
+        var rp: [2]Limb = undefined;
+
+        for (divisors) |d| {
+            for (0..3) |pat| {
+                if (pat == 0) {
+                    @memset(np, max);
+                } else if (pat == 1) {
+                    @memset(np, 0);
+                    np[nn - 1] = d[1];
+                    np[nn - 2] = d[0];
+                } else {
+                    for (np) |*v| v.* = rnd.int(Limb);
+                }
+                try divRem(alloc, qp.ptr, &rp, 0, np, &d);
+                // Verify rp < d and qp * d + rp == np
+                try std.testing.expect(shift_bit.compare(&rp, &d) < 0);
+                if (qp.len >= 2) {
+                    _ = mul.mulBasecase(prod, qp, &d);
+                } else {
+                    _ = mul.mulBasecase(prod, &d, qp);
+                }
+                const c = add_sub.add(prod[0..nn], prod[0..nn], &rp);
+                try std.testing.expectEqual(@as(Limb, 0), c);
+                try std.testing.expectEqual(@as(Limb, 0), prod[nn]);
+                try std.testing.expectEqualSlices(Limb, np, prod[0..nn]);
+            }
+        }
     }
 }

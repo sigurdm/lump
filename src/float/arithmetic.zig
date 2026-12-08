@@ -236,32 +236,44 @@ pub fn mulU64(allocator: Allocator, rop: *MpfStruct, op1: *const MpfStruct, op2:
     core.setNormalizedLimbs(rop, prod, op1._mp_exp + 1, core.isNegative(op1));
 }
 
-/// Floating-point division `rop = op1 / op2` (`mpf_div`), zero-padding the low dividend so
-/// Triangular quotient-only approximate division for `mpf_div` (`bn >= 3`, `p >= 3`, `p <= 256`):
-/// computes `qp[0 .. p + 1] ~= floor((a * B^(bn + p - a.len)) / b)` using `G = 2` guard limbs
-/// below limb `0` of the quotient (`~p^2 / 2` multiply-subtracts instead of `p^2`, zero remainder).
-/// Error is strictly `< 2 * p / B^2 << 1 ULP` in the 64-bit guard limb `qp[0]`.
-fn divQuotientApprox(
-    allocator: Allocator,
+inline fn subMulSmallApprox(u_slice: []Limb, d_slice: []const Limb, qhat: Limb) Limb {
+    var borrow: Limb = 0;
+    for (0..d_slice.len) |i| {
+        const prod: u128 = @as(u128, d_slice[i]) * qhat + borrow;
+        const plo: Limb = @truncate(prod);
+        const phi: Limb = @truncate(prod >> 64);
+        const diff = @subWithOverflow(u_slice[i], plo);
+        u_slice[i] = diff[0];
+        borrow = phi + diff[1];
+    }
+    return borrow;
+}
+
+/// Core triangular quotient-only approximate division (`bn >= 3`, `p >= 3`, `qp.len == p + 1`).
+/// Caller supplies `mem` of length `(p + 3) + bn` so small precisions avoid 4 KB stack frames.
+inline fn divQuotientApproxBody(
     qp: []Limb,
     a: []const Limb,
     b: []const Limb,
     p: usize,
-) Allocator.Error!void {
+    mem: []Limb,
+) void {
     const bn = b.len;
     const G: usize = 2;
     const u_len = p + G;
-    std.debug.assert(bn >= 3 and p >= 3 and qp.len == p + 1);
-
-    var scratch = memory.ScratchBuffer(512).init(allocator);
-    defer scratch.deinit();
-    const mem = try scratch.slice((u_len + 1) + bn);
     const u = mem[0 .. u_len + 1];
     const d_norm = mem[u_len + 1 .. u_len + 1 + bn];
 
     const shift: u6 = @intCast(@clz(b[bn - 1]));
     if (shift == 0) {
         @memcpy(d_norm, b);
+    } else if (bn <= 8) {
+        const rshift: u6 = @intCast(64 - @as(u7, shift));
+        var i: usize = bn - 1;
+        while (i > 0) : (i -= 1) {
+            d_norm[i] = (b[i] << shift) | (b[i - 1] >> rshift);
+        }
+        d_norm[0] = b[0] << shift;
     } else {
         _ = limbs_shift.shiftLeft(d_norm, b, shift);
     }
@@ -280,6 +292,14 @@ fn divQuotientApprox(
         if (shift == 0) {
             @memcpy(u[z..u_len], a);
             u[u_len] = 0;
+        } else if (a.len <= 8) {
+            const rshift: u6 = @intCast(64 - @as(u7, shift));
+            u[u_len] = a[a.len - 1] >> rshift;
+            var i: usize = a.len - 1;
+            while (i > 0) : (i -= 1) {
+                u[z + i] = (a[i] << shift) | (a[i - 1] >> rshift);
+            }
+            u[z] = a[0] << shift;
         } else {
             u[u_len] = limbs_shift.shiftLeft(u[z..u_len], a, shift);
         }
@@ -289,8 +309,10 @@ fn divQuotientApprox(
     const d0 = d_norm[bn - 2];
     const inv2 = limbs_div.invertTwoLimbs(d1, d0);
 
+    // If qp[p] != 0 on the first step, setNormalizedLimbs takes qp[1..p+1] and discards qp[0].
+    var j_stop: usize = 0;
     var j: usize = p + 1;
-    while (j > 0) {
+    while (j > j_stop) {
         j -= 1;
         const hi = j + G; // 2 .. p + 2
         const sub_n = @min(bn, hi);
@@ -298,9 +320,9 @@ fn divQuotientApprox(
         const u_off = hi - sub_n;
 
         // Guard against rare truncated-divisor carry (u[u_off+1..hi+1] >= d_sub when hi < bn).
-        if (u[hi] > d1 or (u[hi] == d1 and u[hi - 1] >= d0)) {
+        if (j < p and (u[hi] > d1 or (u[hi] == d1 and u[hi - 1] >= d0))) {
             @branchHint(.unlikely);
-            if (j < p and limbs_shift.compare(u[u_off + 1 .. hi + 1], d_sub) >= 0) {
+            if (limbs_shift.compare(u[u_off + 1 .. hi + 1], d_sub) >= 0) {
                 _ = limbs_add_sub.subEqual(u[u_off + 1 .. hi + 1], u[u_off + 1 .. hi + 1], d_sub);
                 const c_qp = limbs_add_sub.addLimb(qp[j + 1 .. p + 1], qp[j + 1 .. p + 1], 1);
                 std.debug.assert(c_qp == 0);
@@ -332,48 +354,58 @@ fn divQuotientApprox(
             const qr = limbs_div.div3By2(uj2, uj1, uj0, d1, d0, inv2);
             qhat = qr.q;
             if (sub_n > 2) {
-                const br = limbs_mul.subMulLimb(u[u_off .. hi - 2], d_sub[0 .. sub_n - 2], qhat);
+                const sub_k = sub_n - 2;
+                const br = if (sub_k <= 4)
+                    subMulSmallApprox(u[u_off .. hi - 2], d_sub[0..sub_k], qhat)
+                else
+                    limbs_mul.subMulLimb(u[u_off .. hi - 2], d_sub[0..sub_k], qhat);
                 const s0 = @subWithOverflow(qr.r0, br);
                 const s1 = @subWithOverflow(qr.r1, @as(Limb, s0[1]));
-                u[hi - 2] = s0[0];
-                u[hi - 1] = s1[0];
-                u[hi] = 0;
-                if (s1[1] != 0) {
+                if (j > j_stop) {
+                    u[hi - 2] = s0[0];
+                    u[hi - 1] = s1[0];
+                    u[hi] = 0;
+                    if (s1[1] != 0) {
+                        @branchHint(.unlikely);
+                        qhat -= 1;
+                        _ = limbs_add_sub.addEqual(u[u_off..hi], u[u_off..hi], d_sub);
+                    }
+                } else if (s1[1] != 0) {
                     @branchHint(.unlikely);
                     qhat -= 1;
-                    _ = limbs_add_sub.addEqual(u[u_off..hi], u[u_off..hi], d_sub);
                 }
-            } else {
+            } else if (j > j_stop) {
                 u[u_off] = qr.r0;
                 u[u_off + 1] = qr.r1;
                 u[hi] = 0;
             }
         }
         qp[j] = qhat;
+        if (j == p and qhat != 0) {
+            j_stop = 1;
+            qp[0] = 0;
+        }
     }
 }
 
-/// Floating-point division `rop = op1 / op2` (`mpf_div`).
-/// Uses triangular quotient-only division for small/medium precisions (`p_need <= 256`, `b.len >= 3`),
-/// and full `tdivQr` otherwise. Asserts `op2 != 0`.
-pub fn div(allocator: Allocator, rop: *MpfStruct, op1: *const MpfStruct, op2: *const MpfStruct) Allocator.Error!void {
-    std.debug.assert(op2._mp_size != 0);
-    if (op1._mp_size == 0) {
-        rop._mp_size = 0;
-        rop._mp_exp = 0;
-        return;
-    }
-
-    const p_need: usize = @intCast(rop._mp_prec);
-    const a_full = core.limbsConst(op1);
-    const b_full = core.limbsConst(op2);
-    const a = if (a_full.len > p_need + 1) a_full[a_full.len - (p_need + 1) ..] else a_full;
-    const b = if (b_full.len > p_need + 1) b_full[b_full.len - (p_need + 1) ..] else b_full;
-
+/// Out-of-line medium/large `mpf_div` path so small-precision `div` (`p_need <= 12`, e.g. `mpf_div_256`)
+/// stays in a tiny ~320-byte stack frame without 4 KB `ScratchBuffer` / stack-probe overhead.
+noinline fn divMediumOrLarge(
+    allocator: Allocator,
+    rop: *MpfStruct,
+    op1: *const MpfStruct,
+    op2: *const MpfStruct,
+    a: []const Limb,
+    b: []const Limb,
+    p_need: usize,
+) Allocator.Error!void {
     if (b.len >= 3 and p_need >= 3 and p_need <= 256) {
         var q_stack: [258]Limb = undefined;
         const q_buf = q_stack[0 .. p_need + 1];
-        try divQuotientApprox(allocator, q_buf, a, b, p_need);
+        var scratch = memory.ScratchBuffer(512).init(allocator);
+        defer scratch.deinit();
+        const mem = try scratch.slice((p_need + 3) + b.len);
+        divQuotientApproxBody(q_buf, a, b, p_need, mem);
         core.setNormalizedLimbs(
             rop,
             q_buf,
@@ -404,6 +436,40 @@ pub fn div(allocator: Allocator, rop: *MpfStruct, op1: *const MpfStruct, op2: *c
         op1._mp_exp - op2._mp_exp + 1,
         core.isNegative(op1) != core.isNegative(op2),
     );
+}
+
+/// Floating-point division `rop = op1 / op2` (`mpf_div`).
+/// Uses triangular quotient-only division for small/medium precisions (`p_need <= 256`, `b.len >= 3`),
+/// and full `tdivQr` otherwise. Asserts `op2 != 0`.
+pub fn div(allocator: Allocator, rop: *MpfStruct, op1: *const MpfStruct, op2: *const MpfStruct) Allocator.Error!void {
+    std.debug.assert(op2._mp_size != 0);
+    if (op1._mp_size == 0) {
+        rop._mp_size = 0;
+        rop._mp_exp = 0;
+        return;
+    }
+
+    const p_need: usize = @intCast(rop._mp_prec);
+    const a_full = core.limbsConst(op1);
+    const b_full = core.limbsConst(op2);
+    const a = if (a_full.len > p_need + 1) a_full[a_full.len - (p_need + 1) ..] else a_full;
+    const b = if (b_full.len > p_need + 1) b_full[b_full.len - (p_need + 1) ..] else b_full;
+
+    if (b.len >= 3 and p_need >= 3 and p_need <= 12 and (p_need + 3) + b.len <= 32) {
+        var q_small: [13]Limb = undefined;
+        var mem_small: [32]Limb = undefined;
+        const q_buf = q_small[0 .. p_need + 1];
+        divQuotientApproxBody(q_buf, a, b, p_need, mem_small[0 .. (p_need + 3) + b.len]);
+        core.setNormalizedLimbs(
+            rop,
+            q_buf,
+            op1._mp_exp - op2._mp_exp + 1,
+            core.isNegative(op1) != core.isNegative(op2),
+        );
+        return;
+    }
+
+    return divMediumOrLarge(allocator, rop, op1, op2, a, b, p_need);
 }
 
 /// Scalar divided by float `rop = op1 / op2` (`mpf_ui_div`).

@@ -116,63 +116,34 @@ pub fn addEqual(rp: [*]Limb, s1: [*]const Limb, s2: [*]const Limb, n: usize) ali
 pub fn subEqual(rp: [*]Limb, s1: [*]const Limb, s2: [*]const Limb, n: usize) align(kernel_align) Limb {
     var borrow: u1 = 0;
     var i: usize = 0;
-    if (comptime builtin.cpu.arch == .aarch64) {
-        while (i + 8 <= n) : (i += 8) {
-            const a: u576 = @bitCast([9]Limb{
-                0,
-                s1[i + 0],
-                s1[i + 1],
-                s1[i + 2],
-                s1[i + 3],
-                s1[i + 4],
-                s1[i + 5],
-                s1[i + 6],
-                s1[i + 7],
-            });
-            const b: u576 = @bitCast([9]Limb{
-                borrow,
-                s2[i + 0],
-                s2[i + 1],
-                s2[i + 2],
-                s2[i + 3],
-                s2[i + 4],
-                s2[i + 5],
-                s2[i + 6],
-                s2[i + 7],
-            });
-            const diff = @subWithOverflow(a, b);
-            const out: [9]Limb = @bitCast(diff[0]);
-            rp[i..][0..8].* = out[1..9].*;
-            borrow = diff[1];
-        }
-    } else {
-        while (i + 7 <= n) : (i += 7) {
-            // Inject incoming borrow via `0 - borrow` in lane 0: borrows from lane 1 iff `borrow == 1`.
-            const a: u512 = @bitCast([8]Limb{
-                0,
-                s1[i + 0],
-                s1[i + 1],
-                s1[i + 2],
-                s1[i + 3],
-                s1[i + 4],
-                s1[i + 5],
-                s1[i + 6],
-            });
-            const b: u512 = @bitCast([8]Limb{
-                borrow,
-                s2[i + 0],
-                s2[i + 1],
-                s2[i + 2],
-                s2[i + 3],
-                s2[i + 4],
-                s2[i + 5],
-                s2[i + 6],
-            });
-            const diff = @subWithOverflow(a, b);
-            const out: [8]Limb = @bitCast(diff[0]);
-            rp[i..][0..7].* = out[1..8].*;
-            borrow = diff[1];
-        }
+    while (i + 7 <= n) : (i += 7) {
+        // Inject incoming borrow via `0 - borrow` in lane 0: borrows from lane 1 iff `borrow == 1`.
+        // Keep power-of-2 u512 on all targets including AArch64 (non-power-of-2 u576 @subWithOverflow
+        // widens to u1024 in LLVM and emits 7 serial ngcs instructions).
+        const a: u512 = @bitCast([8]Limb{
+            0,
+            s1[i + 0],
+            s1[i + 1],
+            s1[i + 2],
+            s1[i + 3],
+            s1[i + 4],
+            s1[i + 5],
+            s1[i + 6],
+        });
+        const b: u512 = @bitCast([8]Limb{
+            borrow,
+            s2[i + 0],
+            s2[i + 1],
+            s2[i + 2],
+            s2[i + 3],
+            s2[i + 4],
+            s2[i + 5],
+            s2[i + 6],
+        });
+        const diff = @subWithOverflow(a, b);
+        const out: [8]Limb = @bitCast(diff[0]);
+        rp[i..][0..7].* = out[1..8].*;
+        borrow = diff[1];
     }
     while (i < n) : (i += 1) {
         const d1 = @subWithOverflow(s1[i], s2[i]);
