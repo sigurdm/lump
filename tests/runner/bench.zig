@@ -58,8 +58,8 @@ pub fn run(ctx: *const Context, args: []const []const u8) !void {
     const ours_entries = parseBenchOutput(alloc, ours_raw);
     const ref_entries = parseBenchOutput(alloc, ref_raw);
 
-    ctx.out("\n{s: <16} {s: >12} {s: >12} {s: >12}\n", .{ "Benchmark", "Ours (us)", "Ref (us)", "Ratio (O/R)" });
-    ctx.out("{s} {s} {s} {s}\n", .{ "----------------", "------------", "------------", "------------" });
+    ctx.out("\n{s: <20} {s: >12} {s: >12} {s: >12}\n", .{ "Benchmark", "Ours (us)", "Ref (us)", "Ratio (O/R)" });
+    ctx.out("{s} {s} {s} {s}\n", .{ "--------------------", "------------", "------------", "------------" });
 
     var mul_8k: ?f64 = null;
     var mul_32k: ?f64 = null;
@@ -70,7 +70,7 @@ pub fn run(ctx: *const Context, args: []const []const u8) !void {
         const ours_s = ctx.fmt("{d:.2}", .{e.us});
         const ref_s = ctx.fmt("{d:.2}", .{r});
         const ratio_s = ctx.fmt("{d:.2}x", .{ratio});
-        ctx.out("{s: <16} {s: >12} {s: >12} {s: >12}\n", .{ e.name, ours_s, ref_s, ratio_s });
+        ctx.out("{s: <20} {s: >12} {s: >12} {s: >12}\n", .{ e.name, ours_s, ref_s, ratio_s });
         if (std.mem.eql(u8, e.name, "mul_8192")) mul_8k = e.us;
         if (std.mem.eql(u8, e.name, "mul_32768")) mul_32k = e.us;
     }
