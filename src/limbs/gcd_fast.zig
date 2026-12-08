@@ -23,6 +23,7 @@
 //! - Applies the 2x2 transition matrix in a single fused pass (`applyLehmerUVFused` /
 //!   `applyLehmerOppositeSigned`) with zero-copy ping-pong buffer swaps between steps.
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("../types.zig");
 const memory = @import("../memory.zig");
 const thresholds = @import("thresholds.zig");
@@ -391,7 +392,10 @@ inline fn computeLehmerStepImpl(
     v: []const Limb,
     jac: if (track_jac) *JacobiState else void,
 ) LehmerMatrix {
-    if (u.len >= 3) {
+    // On wasm32 (native i64, emulated u128), 63-bit single-word Lehmer avoids software
+    // 128-bit arithmetic for small operands (u.len <= 8) where matrix computation dominates.
+    const lehmer128_min: usize = if (comptime builtin.cpu.arch == .wasm32) 9 else 3;
+    if (u.len >= lehmer128_min) {
         const top = alignedTop127(u, v);
         if (top.v_hi != 0) return lehmerMatrix128Impl(track_jac, top.u_hi, top.v_hi, jac);
         return .{ .m00 = 1, .m01 = 0, .m10 = 0, .m11 = 1, .even = true, .steps = 0 };

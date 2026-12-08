@@ -493,7 +493,96 @@ fn divRemTwoLimbs(qp: [*]Limb, rp: [*]Limb, np: []const Limb, d_lo: Limb, d_hi: 
     rp[1] = qr0.r1 >> shift;
 }
 
+inline fn subMul2Wide(u_ptr: *[2]Limb, d0: Limb, d1: Limb, qhat: Limb, init_borrow: Limb) Limb {
+    const p0: DoubleLimb = @as(DoubleLimb, d0) * qhat;
+    const p1: DoubleLimb = @as(DoubleLimb, d1) * qhat;
+    const plo: u128 = @bitCast([2]Limb{ @truncate(p0), @truncate(p1) });
+    const phi: u128 = @bitCast([2]Limb{ init_borrow, @truncate(p0 >> 64) });
+    const psum = @addWithOverflow(plo, phi);
+    const cur: u128 = @bitCast(u_ptr.*);
+    const diff = @subWithOverflow(cur, psum[0]);
+    u_ptr.* = @bitCast(diff[0]);
+    return @as(Limb, @truncate(p1 >> 64)) + psum[1] + diff[1];
+}
+
+inline fn subMul4Wide(u_ptr: *[4]Limb, d0: Limb, d1: Limb, d2: Limb, d3: Limb, qhat: Limb) Limb {
+    const p0: DoubleLimb = @as(DoubleLimb, d0) * qhat;
+    const p1: DoubleLimb = @as(DoubleLimb, d1) * qhat;
+    const p2: DoubleLimb = @as(DoubleLimb, d2) * qhat;
+    const p3: DoubleLimb = @as(DoubleLimb, d3) * qhat;
+    const plo: u256 = @bitCast([4]Limb{ @truncate(p0), @truncate(p1), @truncate(p2), @truncate(p3) });
+    const phi: u256 = @bitCast([4]Limb{ 0, @truncate(p0 >> 64), @truncate(p1 >> 64), @truncate(p2 >> 64) });
+    const psum = @addWithOverflow(plo, phi);
+    const cur: u256 = @bitCast(u_ptr.*);
+    const diff = @subWithOverflow(cur, psum[0]);
+    u_ptr.* = @bitCast(diff[0]);
+    return @as(Limb, @truncate(p3 >> 64)) + psum[1] + diff[1];
+}
+
+/// Register-resident `dn == 8` normalized division (`div_8` / 512-bit divisor):
+/// keeps all 8 divisor limbs in registers and runs an unrolled `u256` + `u128` wide-integer
+/// `subMul` carry chain per quotient limb with zero `subMulLimb` call overhead.
+noinline fn divBasecaseNorm8(qp: []Limb, u: []Limb, d_norm: *const [8]Limb) void {
+    const dd0 = d_norm[0];
+    const dd1 = d_norm[1];
+    const dd2 = d_norm[2];
+    const dd3 = d_norm[3];
+    const dd4 = d_norm[4];
+    const dd5 = d_norm[5];
+    const d0 = d_norm[6];
+    const d1 = d_norm[7];
+    const inv2 = invertTwoLimbs(d1, d0);
+
+    var j: usize = qp.len;
+    while (j > 0) {
+        j -= 1;
+        const uj2 = u[j + 8];
+        const uj1 = u[j + 7];
+        const uj0 = u[j + 6];
+
+        if (uj2 == 0 and uj1 < d1) {
+            qp[j] = 0;
+            continue;
+        }
+
+        var qhat: Limb = undefined;
+        if (uj2 == d1 and uj1 >= d0) {
+            @branchHint(.unlikely);
+            qhat = std.math.maxInt(Limb);
+            const borrow = mul.subMulLimb(u[j .. j + 8], d_norm, qhat);
+            if (u[j + 8] < borrow) {
+                qhat -= 1;
+                const c = add_sub.addEqual(u[j .. j + 8], u[j .. j + 8], d_norm);
+                std.debug.assert(u[j + 8] + c == borrow);
+                u[j + 8] = 0;
+            } else {
+                u[j + 8] -= borrow;
+            }
+        } else {
+            const qr = div3By2(uj2, uj1, uj0, d1, d0, inv2);
+            qhat = qr.q;
+            const br4 = subMul4Wide(u[j..][0..4], dd0, dd1, dd2, dd3, qhat);
+            const br = subMul2Wide(u[j + 4 ..][0..2], dd4, dd5, qhat, br4);
+            const s0 = @subWithOverflow(qr.r0, br);
+            const s1 = @subWithOverflow(qr.r1, @as(Limb, s0[1]));
+            u[j + 6] = s0[0];
+            u[j + 7] = s1[0];
+            u[j + 8] = 0;
+            if (s1[1] != 0) {
+                @branchHint(.unlikely);
+                qhat -= 1;
+                const c = add_sub.addEqual(u[j .. j + 8], u[j .. j + 8], d_norm);
+                std.debug.assert(c == 1);
+            }
+        }
+        qp[j] = qhat;
+    }
+}
+
 inline fn subMulSmallInline(u_slice: []Limb, d_slice: []const Limb, qhat: Limb) Limb {
+    if (d_slice.len == 2) {
+        return subMul2Wide(u_slice[0..2], d_slice[0], d_slice[1], qhat, 0);
+    }
     var borrow: Limb = 0;
     for (0..d_slice.len) |i| {
         const prod: DoubleLimb = @as(DoubleLimb, d_slice[i]) * qhat + borrow;
@@ -515,13 +604,13 @@ inline fn subMulSmallInline(u_slice: []Limb, d_slice: []const Limb, qhat: Limb) 
 pub fn divBasecaseNormalized(qp: []Limb, u: []Limb, d_norm: []const Limb) void {
     const dn = d_norm.len;
     std.debug.assert(dn >= 2 and u.len == qp.len + dn);
+    if (dn == 8) {
+        divBasecaseNorm8(qp, u, d_norm[0..8]);
+        return;
+    }
     const d1 = d_norm[dn - 1];
     const d0 = d_norm[dn - 2];
     const inv2 = invertTwoLimbs(d1, d0);
-
-    // Inline small subMul directly on AArch64 (dn <= 10) and tiny dn <= 4 elsewhere to avoid
-    // per-limb function call overhead on div_4 / div_8.
-    const inline_submul_max: usize = if (comptime builtin.cpu.arch == .aarch64) 10 else 4;
 
     var j: usize = qp.len;
     while (j > 0) {
@@ -552,7 +641,7 @@ pub fn divBasecaseNormalized(qp: []Limb, u: []Limb, d_norm: []const Limb) void {
             const qr = div3By2(uj2, uj1, uj0, d1, d0, inv2);
             qhat = qr.q;
             if (dn > 2) {
-                const br = if (dn <= inline_submul_max)
+                const br = if (dn <= 4)
                     subMulSmallInline(u[j .. j + dn - 2], d_norm[0 .. dn - 2], qhat)
                 else
                     mul.subMulLimb(u[j .. j + dn - 2], d_norm[0 .. dn - 2], qhat);
