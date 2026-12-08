@@ -1,0 +1,211 @@
+name: Benchmarks (ARM64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pairs:
+        description: 'Number of symmetric ABBA pairs (2*pairs runs per binary)'
+        required: false
+        default: '3'
+        type: string
+
+env:
+  ZIG_VERSION: '0.17.1'
+
+jobs:
+  bench-linux-aarch64:
+    name: Benchmark Linux aarch64 (native ARM64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Host CPU & system GMP info
+        run: |
+          uname -a
+          lscpu | grep -E "Architecture|Model name|CPU\(s\)|L1d|L2|Flags" || true
+          sudo apt-get update
+          sudo apt-get install -y libgmp-dev gcc curl xz-utils python3
+          dpkg-query -W libgmp-dev
+
+      - name: Cache Zig
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zig-0.17.1
+          key: zig-0.17.1-aarch64-linux
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          if [ ! -x "$HOME/.local/zig-0.17.1/zig" ]; then
+            mkdir -p "$HOME/.local/zig-0.17.1"
+            curl -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz
+            echo "a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795  /tmp/zig.tar.xz" | sha256sum -c -
+            tar -xJf /tmp/zig.tar.xz --strip-components=1 -C "$HOME/.local/zig-0.17.1"
+            rm -f /tmp/zig.tar.xz
+          fi
+          echo "$HOME/.local/zig-0.17.1" >> "$GITHUB_PATH"
+
+      - name: Build ReleaseFast lump & benchmark harnesses
+        run: |
+          zig version
+          zig build -Doptimize=ReleaseFast
+          mkdir -p build/bench
+          gcc -O3 -Wall -Wextra -Izig-out/include bench/bench.c zig-out/lib/libgmp.a -o build/bench/bench_ours
+          REF_GMP_A="$(gcc -print-file-name=libgmp.a)"
+          if [ -f "$REF_GMP_A" ]; then
+            gcc -O3 -Wall -Wextra bench/bench.c "$REF_GMP_A" -o build/bench/bench_ref
+          else
+            gcc -O3 -Wall -Wextra bench/bench.c -lgmp -o build/bench/bench_ref
+          fi
+
+      - name: Run symmetric ABBA benchmarks (Linux aarch64 vs system GMP)
+        env:
+          PAIRS: ${{ github.event.inputs.pairs || '3' }}
+        run: |
+          python3 - <<'PY'
+          import math, os, subprocess
+
+          pairs = int(os.environ.get("PAIRS", "3"))
+          def run_bin(path):
+              out = subprocess.check_output([path], text=True)
+              res = {}
+              for line in out.splitlines():
+                  parts = line.split()
+                  if len(parts) == 2:
+                      res[parts[0]] = float(parts[1])
+              return res
+
+          ours_runs, ref_runs = {}, {}
+          order = []
+          def rec(target, data):
+              if not order:
+                  order.extend(data.keys())
+              for k, v in data.items():
+                  target.setdefault(k, []).append(v)
+
+          for _ in range(pairs):
+              rec(ours_runs, run_bin("build/bench/bench_ours"))
+              rec(ref_runs, run_bin("build/bench/bench_ref"))
+              rec(ref_runs, run_bin("build/bench/bench_ref"))
+              rec(ours_runs, run_bin("build/bench/bench_ours"))
+
+          rows = []
+          for name in order:
+              o = min(ours_runs[name])
+              r = min(ref_runs[name])
+              if o > 0 and r > 0:
+                  rows.append((name, o, r, o / r))
+
+          ratios = sorted(x[3] for x in rows)
+          n = len(ratios)
+          geomean = math.exp(sum(math.log(x) for x in ratios) / n)
+          faster = sum(1 for x in ratios if x <= 1.0)
+          def pct(p):
+              return ratios[min(n - 1, int(p * (n - 1)))]
+
+          print(f"=== Linux aarch64 ABBA (min of {2 * pairs} runs/binary, {n} benchmarks) ===")
+          print(f"Geomean: {geomean:.4f}x | min={ratios[0]:.2f}x p25={pct(0.25):.2f}x median={pct(0.50):.2f}x p75={pct(0.75):.2f}x p90={pct(0.90):.2f}x max={ratios[-1]:.2f}x | <=1.00x: {faster}/{n}")
+          print(f"\n{'Benchmark':<22} {'Ours (us)':>12} {'Ref (us)':>12} {'Ratio':>10}")
+          print("-" * 60)
+          for name, o, r, rat in rows:
+              print(f"{name:<22} {o:>12.3f} {r:>12.3f} {rat:>9.2f}x")
+
+          print("\n--- Slowest 20 (sorted by ratio) ---")
+          for name, o, r, rat in sorted(rows, key=lambda x: -x[3])[:20]:
+              print(f"{name:<22} {o:>12.3f} {r:>12.3f} {rat:>9.2f}x")
+          PY
+
+  bench-macos-aarch64:
+    name: Benchmark macOS aarch64 (Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Host CPU & Homebrew GMP info
+        run: |
+          uname -a
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.l1dcachesize hw.l2cachesize || true
+          brew install gmp
+          brew list --versions gmp
+
+      - name: Cache Zig
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zig-0.17.1
+          key: zig-0.17.1-aarch64-macos
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          if [ ! -x "$HOME/.local/zig-0.17.1/zig" ]; then
+            mkdir -p "$HOME/.local/zig-0.17.1"
+            curl -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz -o /tmp/zig.tar.xz
+            echo "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d  /tmp/zig.tar.xz" | shasum -a 256 -c -
+            tar -xJf /tmp/zig.tar.xz --strip-components=1 -C "$HOME/.local/zig-0.17.1"
+            rm -f /tmp/zig.tar.xz
+          fi
+          echo "$HOME/.local/zig-0.17.1" >> "$GITHUB_PATH"
+
+      - name: Build ReleaseFast lump & benchmark harnesses
+        run: |
+          zig version
+          zig build -Doptimize=ReleaseFast
+          GMP_PREFIX="$(brew --prefix gmp)"
+          mkdir -p build/bench
+          clang -O3 -Wall -Wextra -Izig-out/include bench/bench.c zig-out/lib/libgmp.a -o build/bench/bench_ours
+          clang -O3 -Wall -Wextra -I"$GMP_PREFIX/include" bench/bench.c "$GMP_PREFIX/lib/libgmp.a" -o build/bench/bench_ref
+
+      - name: Run symmetric ABBA benchmarks (macOS Apple Silicon vs Homebrew GMP)
+        env:
+          PAIRS: ${{ github.event.inputs.pairs || '3' }}
+        run: |
+          python3 - <<'PY'
+          import math, os, subprocess
+
+          pairs = int(os.environ.get("PAIRS", "3"))
+          def run_bin(path):
+              out = subprocess.check_output([path], text=True)
+              res = {}
+              for line in out.splitlines():
+                  parts = line.split()
+                  if len(parts) == 2:
+                      res[parts[0]] = float(parts[1])
+              return res
+
+          ours_runs, ref_runs = {}, {}
+          order = []
+          def rec(target, data):
+              if not order:
+                  order.extend(data.keys())
+              for k, v in data.items():
+                  target.setdefault(k, []).append(v)
+
+          for _ in range(pairs):
+              rec(ours_runs, run_bin("build/bench/bench_ours"))
+              rec(ref_runs, run_bin("build/bench/bench_ref"))
+              rec(ref_runs, run_bin("build/bench/bench_ref"))
+              rec(ours_runs, run_bin("build/bench/bench_ours"))
+
+          rows = []
+          for name in order:
+              o = min(ours_runs[name])
+              r = min(ref_runs[name])
+              if o > 0 and r > 0:
+                  rows.append((name, o, r, o / r))
+
+          ratios = sorted(x[3] for x in rows)
+          n = len(ratios)
+          geomean = math.exp(sum(math.log(x) for x in ratios) / n)
+          faster = sum(1 for x in ratios if x <= 1.0)
+          def pct(p):
+              return ratios[min(n - 1, int(p * (n - 1)))]
+
+          print(f"=== macOS aarch64 ABBA (min of {2 * pairs} runs/binary, {n} benchmarks) ===")
+          print(f"Geomean: {geomean:.4f}x | min={ratios[0]:.2f}x p25={pct(0.25):.2f}x median={pct(0.50):.2f}x p75={pct(0.75):.2f}x p90={pct(0.90):.2f}x max={ratios[-1]:.2f}x | <=1.00x: {faster}/{n}")
+          print(f"\n{'Benchmark':<22} {'Ours (us)':>12} {'Ref (us)':>12} {'Ratio':>10}")
+          print("-" * 60)
+          for name, o, r, rat in rows:
+              print(f"{name:<22} {o:>12.3f} {r:>12.3f} {rat:>9.2f}x")
+
+          print("\n--- Slowest 20 (sorted by ratio) ---")
+          for name, o, r, rat in sorted(rows, key=lambda x: -x[3])[:20]:
+              print(f"{name:<22} {o:>12.3f} {r:>12.3f} {rat:>9.2f}x")
+          PY
