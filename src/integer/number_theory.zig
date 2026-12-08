@@ -1334,12 +1334,37 @@ fn prodRange(allocator: memory.Allocator, rop: *MpzStruct, lo: u64, hi: u64, ste
     try arith.mul(allocator, rop, &left, &right);
 }
 
+/// Comptime odd-only prime bitset up to 8191 (512 bytes) eliminating heap allocation
+/// and runtime sieving in `factorialU64`, `primorialU64`, and `binomialU64U64` for `n <= 8191`.
+const small_odd_sieve_limit: usize = 8191;
+const small_odd_sieve_bits: [((small_odd_sieve_limit - 1) >> 4) + 1]u8 = blk: {
+    @setEvalBranchQuota(200000);
+    const max_idx = (small_odd_sieve_limit - 1) >> 1;
+    var bits: [(max_idx >> 3) + 1]u8 = @splat(0);
+    bits[0] |= 1;
+    var p: usize = 3;
+    while (p * p <= small_odd_sieve_limit) : (p += 2) {
+        const p_idx = p >> 1;
+        if (((bits[p_idx >> 3] >> @as(u3, @truncate(p_idx))) & 1) == 0) {
+            var j = (p * p) >> 1;
+            while (j <= max_idx) : (j += p) {
+                bits[j >> 3] |= @as(u8, 1) << @as(u3, @truncate(j));
+            }
+        }
+    }
+    break :blk bits;
+};
+
 const OddSieve = struct {
-    bits: []u8,
+    bits: []const u8,
     max_odd_idx: usize, // represents odd number 2 * max_odd_idx + 1 <= limit
+    owned: bool,
 
     fn init(allocator: memory.Allocator, limit: usize) memory.Allocator.Error!OddSieve {
         const max_idx: usize = if (limit >= 1) (limit - 1) >> 1 else 0;
+        if (limit <= small_odd_sieve_limit) {
+            return .{ .bits = &small_odd_sieve_bits, .max_odd_idx = max_idx, .owned = false };
+        }
         const n_bytes = (max_idx >> 3) + 1;
         const raw = try memory.allocBytes(allocator, n_bytes);
         const bits = raw[0..n_bytes];
@@ -1357,11 +1382,13 @@ const OddSieve = struct {
                 }
             }
         }
-        return .{ .bits = bits, .max_odd_idx = max_idx };
+        return .{ .bits = bits, .max_odd_idx = max_idx, .owned = true };
     }
 
     fn deinit(self: *OddSieve, allocator: memory.Allocator) void {
-        memory.freeBytes(allocator, self.bits.ptr, self.bits.len);
+        if (self.owned) {
+            memory.freeBytes(allocator, @constCast(self.bits.ptr), self.bits.len);
+        }
     }
 
     inline fn isPrimeIdx(self: OddSieve, idx: usize) bool {
@@ -1370,29 +1397,39 @@ const OddSieve = struct {
 };
 
 const LimbVec = struct {
-    buf: []Limb = &.{},
+    inline_buf: [8]Limb = undefined,
+    heap_buf: []Limb = &.{},
     len: usize = 0,
 
     fn deinit(self: *LimbVec, allocator: memory.Allocator) void {
-        if (self.buf.len > 0) memory.freeLimbs(allocator, self.buf);
-        self.buf = &.{};
+        if (self.heap_buf.len > 0) memory.freeLimbs(allocator, self.heap_buf);
+        self.heap_buf = &.{};
         self.len = 0;
     }
 
     fn append(self: *LimbVec, allocator: memory.Allocator, val: Limb) memory.Allocator.Error!void {
-        if (self.len == self.buf.len) {
-            const new_cap: usize = if (self.buf.len == 0) 64 else self.buf.len * 2;
+        if (self.heap_buf.len == 0) {
+            if (self.len < self.inline_buf.len) {
+                self.inline_buf[self.len] = val;
+                self.len += 1;
+                return;
+            }
+            const new_buf = try memory.allocLimbs(allocator, 64);
+            @memcpy(new_buf[0..self.len], self.inline_buf[0..self.len]);
+            self.heap_buf = new_buf;
+        } else if (self.len == self.heap_buf.len) {
+            const new_cap: usize = self.heap_buf.len * 2;
             const new_buf = try memory.allocLimbs(allocator, new_cap);
-            if (self.len > 0) @memcpy(new_buf[0..self.len], self.buf[0..self.len]);
-            if (self.buf.len > 0) memory.freeLimbs(allocator, self.buf);
-            self.buf = new_buf;
+            @memcpy(new_buf[0..self.len], self.heap_buf[0..self.len]);
+            memory.freeLimbs(allocator, self.heap_buf);
+            self.heap_buf = new_buf;
         }
-        self.buf[self.len] = val;
+        self.heap_buf[self.len] = val;
         self.len += 1;
     }
 
-    inline fn slice(self: LimbVec) []const Limb {
-        return self.buf[0..self.len];
+    inline fn slice(self: *const LimbVec) []const Limb {
+        return if (self.heap_buf.len > 0) self.heap_buf[0..self.len] else self.inline_buf[0..self.len];
     }
 };
 
@@ -1477,8 +1514,9 @@ inline fn pushFactorBit(
     p: u64,
 ) memory.Allocator.Error!void {
     const a = accs[bit];
-    if (a <= std.math.maxInt(u64) / p) {
-        accs[bit] = a * p;
+    const mres = @mulWithOverflow(a, p);
+    if (mres[1] == 0) {
+        accs[bit] = mres[0];
     } else {
         try lists[bit].append(allocator, a);
         accs[bit] = p;
@@ -1550,8 +1588,9 @@ pub fn factorialU64(allocator: memory.Allocator, rop: *MpzStruct, n: u64) memory
     while (idx <= sieve.max_odd_idx) : (idx += 1) {
         if (!sieve.isPrimeIdx(idx)) continue;
         const p: u64 = 2 * @as(u64, idx) + 1;
-        if (acc0 <= std.math.maxInt(u64) / p) {
-            acc0 *= p;
+        const mres = @mulWithOverflow(acc0, p);
+        if (mres[1] == 0) {
+            acc0 = mres[0];
         } else {
             try lists[0].append(allocator, acc0);
             acc0 = p;
@@ -1657,8 +1696,9 @@ pub fn primorialU64(allocator: memory.Allocator, rop: *MpzStruct, n: u64) memory
     while (idx <= sieve.max_odd_idx) : (idx += 1) {
         if (!sieve.isPrimeIdx(idx)) continue;
         const p: u64 = 2 * @as(u64, idx) + 1;
-        if (acc <= std.math.maxInt(u64) / p) {
-            acc *= p;
+        const mres = @mulWithOverflow(acc, p);
+        if (mres[1] == 0) {
+            acc = mres[0];
         } else {
             try chunks.append(allocator, acc);
             acc = p;
@@ -1738,19 +1778,41 @@ pub fn binomialU64U64(allocator: memory.Allocator, rop: *MpzStruct, n: u64, k_in
             }
         }
 
-        // 2. Medium odd primes sqrt(n) < p <= n/2: e in {0, 1}, e == 1 iff (n % p) < (k % p)
+        // 2a. Medium odd primes sqrt(n) < p <= n/3: e in {0, 1}, e == 1 iff (n % p) < (k % p).
+        // Since n <= 4_000_000 < 2^32, 32-bit modulo halves hardware division latency.
+        const third_n: u64 = n / 3;
+        const third_idx: usize = @intCast(@min((third_n -| 1) >> 1, sieve.max_odd_idx));
         const half_idx: usize = @intCast(@min((half_n -| 1) >> 1, sieve.max_odd_idx));
+        const n32: u32 = @intCast(n);
+        const k32: u32 = @intCast(k);
         var acc0: u64 = accs[0];
-        while (idx <= half_idx) : (idx += 1) {
+        while (idx <= third_idx) : (idx += 1) {
             if (!sieve.isPrimeIdx(idx)) continue;
-            const p: u64 = 2 * @as(u64, idx) + 1;
-            if ((n % p) < (k % p)) {
-                if (acc0 <= std.math.maxInt(u64) / p) {
-                    acc0 *= p;
+            const p32: u32 = @intCast(2 * idx + 1);
+            if ((n32 % p32) < (k32 % p32)) {
+                const p: u64 = p32;
+                const mres = @mulWithOverflow(acc0, p);
+                if (mres[1] == 0) {
+                    acc0 = mres[0];
                 } else {
                     try lists[0].append(allocator, acc0);
                     acc0 = p;
                 }
+            }
+        }
+
+        // 2b. Primes in (n/3, n/2]: floor(n/p) == 2, so e == 1 iff p > max(k, floor(m/2)) (zero divisions!).
+        const mid_lo_idx: usize = @max(third_idx + 1, @as(usize, @intCast((@max(k, m >> 1) + 1) >> 1)));
+        idx = mid_lo_idx;
+        while (idx <= half_idx) : (idx += 1) {
+            if (!sieve.isPrimeIdx(idx)) continue;
+            const p: u64 = 2 * @as(u64, idx) + 1;
+            const mres = @mulWithOverflow(acc0, p);
+            if (mres[1] == 0) {
+                acc0 = mres[0];
+            } else {
+                try lists[0].append(allocator, acc0);
+                acc0 = p;
             }
         }
 
@@ -1762,8 +1824,9 @@ pub fn binomialU64U64(allocator: memory.Allocator, rop: *MpzStruct, n: u64, k_in
         while (idx <= sieve.max_odd_idx) : (idx += 1) {
             if (!sieve.isPrimeIdx(idx)) continue;
             const p: u64 = 2 * @as(u64, idx) + 1;
-            if (acc0 <= std.math.maxInt(u64) / p) {
-                acc0 *= p;
+            const mres = @mulWithOverflow(acc0, p);
+            if (mres[1] == 0) {
+                acc0 = mres[0];
             } else {
                 try lists[0].append(allocator, acc0);
                 acc0 = p;
@@ -2475,5 +2538,41 @@ test "c_gcdUi negative zero, prodRange maxInt(u64) step, and probabPrimeP >50 re
         try std.testing.expect(try isProbablePrime(alloc, &b, 25) >= 1);
         try arith.sub(alloc, &r, &a, &b);
         try std.testing.expectEqual(@as(u64, 569), init_set.getU64(&r));
+    }
+}
+
+test "binomialU64U64 Pascal identity across small_odd_sieve, (n/3,n/2] split, and runtime sieve" {
+    const alloc = std.testing.allocator;
+    var c_nk: MpzStruct = undefined;
+    var c_a: MpzStruct = undefined;
+    var c_b: MpzStruct = undefined;
+    var sum: MpzStruct = undefined;
+    init_set.init(&c_nk);
+    init_set.init(&c_a);
+    init_set.init(&c_b);
+    init_set.init(&sum);
+    defer init_set.clear(alloc, &c_nk);
+    defer init_set.clear(alloc, &c_a);
+    defer init_set.clear(alloc, &c_b);
+    defer init_set.clear(alloc, &sum);
+
+    // Covers small_odd_sieve (n <= 8191), Step 2a/2b/4 boundaries (k < n/2, k == n/2),
+    // LimbVec inline->heap growth (n=4000,k=2000), and runtime OddSieve (n=9000 > 8191).
+    const pairs = [_][2]u64{
+        .{ 100, 32 },
+        .{ 100, 35 },
+        .{ 110, 32 },
+        .{ 4000, 2000 },
+        .{ 8191, 3000 },
+        .{ 9000, 4500 },
+    };
+    for (pairs) |pr| {
+        const n = pr[0];
+        const k = pr[1];
+        try binomialU64U64(alloc, &c_nk, n, k);
+        try binomialU64U64(alloc, &c_a, n - 1, k - 1);
+        try binomialU64U64(alloc, &c_b, n - 1, k);
+        try arith.add(alloc, &sum, &c_a, &c_b);
+        try std.testing.expectEqual(@as(c_int, 0), arith.compare(&c_nk, &sum));
     }
 }

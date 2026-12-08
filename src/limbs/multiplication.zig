@@ -11,6 +11,7 @@ const std = @import("std");
 const types = @import("../types.zig");
 const memory = @import("../memory.zig");
 const shift_bit = @import("shift_bit.zig");
+const thresholds = @import("thresholds.zig");
 const mul_fast = @import("multiplication_fast.zig");
 const kernels = @import("kernels.zig");
 
@@ -113,6 +114,14 @@ fn c_mpn_submul_1(rp: [*]Limb, s1p: [*]const Limb, n: Size, s2limb: Limb) callco
 fn c_mpn_mul_n(rp: [*]Limb, s1p: [*]const Limb, s2p: [*]const Limb, n: Size) callconv(.c) void {
     const len = types.sizeToUsize(n);
     if (len == 0) return;
+    if (len < thresholds.mul_karatsuba_min) {
+        if (s1p == s2p) {
+            kernels.squareBasecase(rp[0 .. 2 * len], s1p[0..len]);
+        } else {
+            _ = kernels.mulBasecase(rp[0 .. 2 * len], s1p[0..len], s2p[0..len]);
+        }
+        return;
+    }
     mulEqual(memory.mpAllocator(), rp[0 .. 2 * len], s1p[0..len], s2p[0..len]) catch |e| memory.abortOnOom(e);
 }
 
@@ -138,6 +147,10 @@ fn c_mpn_mul_basecase(rp: [*]Limb, s1p: [*]const Limb, s1n: Size, s2p: [*]const 
 fn c_mpn_sqr(rp: [*]Limb, s1p: [*]const Limb, n: Size) callconv(.c) void {
     const len = types.sizeToUsize(n);
     if (len == 0) return;
+    if (len < thresholds.square_karatsuba_min) {
+        kernels.squareBasecase(rp[0 .. 2 * len], s1p[0..len]);
+        return;
+    }
     square(memory.mpAllocator(), rp[0 .. 2 * len], s1p[0..len]) catch |e| memory.abortOnOom(e);
 }
 

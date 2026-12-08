@@ -830,10 +830,12 @@ fn rootImpl(allocator: Allocator, root_out: *MpzStruct, rem_out: ?*MpzStruct, op
     }
 
     const neg = core.isNegative(op);
-    var u: MpzStruct = undefined;
-    init_set.init(&u);
-    defer init_set.clear(allocator, &u);
-    try arith.abs(allocator, &u, op);
+    // Zero-copy read-only positive view of `op` (root_out/rem_out are written only after last read of `u`).
+    const u = MpzStruct{
+        ._mp_alloc = op._mp_alloc,
+        ._mp_size = if (neg) -op._mp_size else op._mp_size,
+        ._mp_d = op._mp_d,
+    };
 
     const bl = core.bitLength(&u);
     if (bl <= n) {
@@ -945,18 +947,83 @@ fn rootImpl(allocator: Allocator, root_out: *MpzStruct, rem_out: ?*MpzStruct, op
             try arith.mul2Exp(allocator, &u_trunc, &u, u_guard_lshift - u_div_shift);
             break :blk &u_trunc;
         };
-        try div.divTruncating(allocator, &q, u_div_ref, &x_pm1);
-        try arith.mul2Exp(allocator, &x, &x, delta);
-        try arith.mulU64(allocator, &x_next, &x, n - 1);
-        try arith.add(allocator, &x_next, &x_next, &q);
-        {
-            const xnl = core.limbsMutable(&x_next);
-            if (xnl.len > 0) {
-                _ = limbs_div.divRemLimb(xnl.ptr, 0, xnl, n);
-                core.normalize(&x_next, xnl.len, false);
+
+        if (n == 3 and cur_b >= 128) {
+            // Residual Newton cube-root step: x_next = (x << delta) + trunc((u_div_ref - (x^3 << delta)) / (3 * x^2)).
+            // Top ~cur_b bits cancel in D = u_div_ref - (x^3 << delta), so |D|/(3*x^2) has only ~delta bits,
+            // letting us drop ~cur_b/64 low limbs of both D and 3*x^2 (truncation error < 2^-64) and halve
+            // the division size while eliminating the final divide-by-3 pass.
+            try arith.mul(allocator, &x_pow, &x_pm1, &x);
+            try arith.mul2Exp(allocator, &x_pow, &x_pow, delta);
+            try arith.sub(allocator, &q, u_div_ref, &x_pow);
+            try arith.mul2Exp(allocator, &x, &x, delta);
+            if (q._mp_size != 0) {
+                const d_neg = core.isNegative(&q);
+                try arith.mulU64(allocator, &x_pm1, &x_pm1, 3);
+                const q_bl = core.bitLength(&q);
+                const m_bl = core.bitLength(&x_pm1);
+                if (q_bl >= m_bl) {
+                    const dq_limbs: usize = (q_bl - m_bl) / 64 + 1;
+                    const ql = core.limbsConst(&q);
+                    const ml = core.limbsConst(&x_pm1);
+                    const keep_m = dq_limbs + 2;
+                    const drop: usize = if (ml.len > keep_m) ml.len - keep_m else 0;
+                    const d_slice = ql[drop..];
+                    const m_slice = ml[drop..];
+                    const dn = m_slice.len;
+                    const qn = d_slice.len - dn + 1;
+                    if (dn >= 6 and dn < mpn_thresholds.div_burnikel_ziegler_min) {
+                        var div_sc: memory.ScratchBuffer(256) = .init(allocator);
+                        defer div_sc.deinit();
+                        const dmem = try div_sc.slice((d_slice.len + 1) + dn);
+                        const u_norm = dmem[0 .. d_slice.len + 1];
+                        const d_norm = dmem[d_slice.len + 1 .. d_slice.len + 1 + dn];
+                        const sh: u6 = @intCast(@clz(m_slice[dn - 1]));
+                        if (sh == 0) {
+                            @memcpy(d_norm, m_slice);
+                            @memcpy(u_norm[0..d_slice.len], d_slice);
+                            u_norm[d_slice.len] = 0;
+                        } else {
+                            _ = limbs_shift.shiftLeft(d_norm, m_slice, sh);
+                            u_norm[d_slice.len] = limbs_shift.shiftLeft(u_norm[0..d_slice.len], d_slice, sh);
+                        }
+                        const q_dst = try core.ensureAllocation(allocator, &x_next, qn);
+                        limbs_div.divQuotientNormalizedApprox(q_dst[0..qn], u_norm, d_norm);
+                        core.normalize(&x_next, qn, false);
+                    } else {
+                        const d_view = MpzStruct{
+                            ._mp_alloc = @intCast(d_slice.len),
+                            ._mp_size = @intCast(d_slice.len),
+                            ._mp_d = @constCast(d_slice.ptr),
+                        };
+                        const m_view = MpzStruct{
+                            ._mp_alloc = @intCast(dn),
+                            ._mp_size = @intCast(dn),
+                            ._mp_d = @constCast(m_slice.ptr),
+                        };
+                        try div.divTruncating(allocator, &x_next, &d_view, &m_view);
+                    }
+                    if (d_neg) {
+                        try arith.sub(allocator, &x, &x, &x_next);
+                    } else {
+                        try arith.add(allocator, &x, &x, &x_next);
+                    }
+                }
             }
+        } else {
+            try div.divTruncating(allocator, &q, u_div_ref, &x_pm1);
+            try arith.mul2Exp(allocator, &x, &x, delta);
+            try arith.mulU64(allocator, &x_next, &x, n - 1);
+            try arith.add(allocator, &x_next, &x_next, &q);
+            {
+                const xnl = core.limbsMutable(&x_next);
+                if (xnl.len > 0) {
+                    _ = limbs_div.divRemLimb(xnl.ptr, 0, xnl, n);
+                    core.normalize(&x_next, xnl.len, false);
+                }
+            }
+            init_set.swap(&x, &x_next);
         }
-        init_set.swap(&x, &x_next);
 
         if (!(n <= 4 and cur_b >= 20)) {
             const u_ref: *const MpzStruct = if (u_base_shift == u_guard_lshift) &u else if (u_base_shift > u_guard_lshift) blk: {
@@ -1660,4 +1727,56 @@ test "root guard-bit fast path and exact cube-root +-1 boundaries" {
     try arith.add(allocator, &p, &p, &x2);
     try std.testing.expect(!(try root(allocator, &r, &p, 3)));
     try std.testing.expectEqual(@as(c_int, 0), arith.compare(&r, &x));
+}
+
+test "root3 residual-Newton covers triangular divQuotientNormalizedApprox, BZ fallback, negative, and aliasing" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x123456789abcdef0);
+    const rnd = prng.random();
+
+    var x: MpzStruct = undefined;
+    var xm1: MpzStruct = undefined;
+    var p: MpzStruct = undefined;
+    var r: MpzStruct = undefined;
+    var rem: MpzStruct = undefined;
+    init_set.init(&x);
+    init_set.init(&xm1);
+    init_set.init(&p);
+    init_set.init(&r);
+    init_set.init(&rem);
+    defer init_set.clear(allocator, &x);
+    defer init_set.clear(allocator, &xm1);
+    defer init_set.clear(allocator, &p);
+    defer init_set.clear(allocator, &r);
+    defer init_set.clear(allocator, &rem);
+
+    // Sizes: 32 limbs (dn < div_burnikel_ziegler_min -> divQuotientNormalizedApprox)
+    // and div_burnikel_ziegler_min + 20 (dn >= div_burnikel_ziegler_min -> div.divTruncating).
+    const root_limbs_list = [_]usize{ 32, mpn_thresholds.div_burnikel_ziegler_min + 20 };
+    for (root_limbs_list) |rl| {
+        const limbs = try allocator.alloc(Limb, rl);
+        defer allocator.free(limbs);
+        for (limbs) |*v| v.* = rnd.int(Limb);
+        limbs[rl - 1] |= (@as(Limb, 1) << 62);
+        try core.setMagnitude(allocator, &x, limbs, false);
+        try arith.subU64(allocator, &xm1, &x, 1);
+        try powU64(allocator, &p, &x, 3);
+
+        // Exact cube + rootRem
+        try std.testing.expect(try rootRem(allocator, &r, &rem, &p, 3));
+        try std.testing.expectEqual(@as(c_int, 0), arith.compare(&r, &x));
+        try std.testing.expectEqual(@as(c_int, 0), rem._mp_size);
+
+        // x^3 - 1
+        try arith.subU64(allocator, &p, &p, 1);
+        try std.testing.expect(!(try root(allocator, &r, &p, 3)));
+        try std.testing.expectEqual(@as(c_int, 0), arith.compare(&r, &xm1));
+
+        // Negative cube -x^3 + aliased root_out == op
+        try arith.addU64(allocator, &p, &p, 1);
+        try arith.neg(allocator, &p, &p);
+        try std.testing.expect(try root(allocator, &p, &p, 3));
+        try arith.neg(allocator, &xm1, &x);
+        try std.testing.expectEqual(@as(c_int, 0), arith.compare(&p, &xm1));
+    }
 }

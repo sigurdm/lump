@@ -1540,7 +1540,9 @@ pub fn mulDispatch(allocator: memory.Allocator, rp: []Limb, s1: []const Limb, s2
         }
         return rp[rp.len - 1];
     }
-    if (s2.len >= thresholds.mul_schonhage_strassen_min and s1.len <= 2 * s2.len) {
+    if ((s2.len >= thresholds.mul_schonhage_strassen_min and s1.len <= 2 * s2.len) or
+        (s1.len + s2.len >= 2 * thresholds.mul_schonhage_strassen_min and s2.len >= 768 and s1.len <= 6 * s2.len))
+    {
         try ssa.mulSchonhageStrassen(allocator, rp, s1, s2);
         return rp[rp.len - 1];
     }
@@ -2004,4 +2006,68 @@ test "SignedNum.addMulSmallAssign covers zero, carry, in-place subMul, and sign-
     a.addMulSmallAssign(&b1, 4, true, &tmp_buf);
     try std.testing.expect(a.neg);
     try std.testing.expectEqualSlices(Limb, &.{ max - 13, 3 }, a.sliceConst());
+}
+
+test "unbalanced SSA mulDispatch and register-resident small mulBasecase match reference" {
+    const alloc = std.testing.allocator;
+    const max = std.math.maxInt(Limb);
+    var prng = std.Random.DefaultPrng.init(0x2718281828459045);
+    const rnd = prng.random();
+
+    // 1. Register-resident mulBasecase n = 1, 2, 3, 4 on all-max and random inputs
+    inline for (.{ 1, 2, 3, 4 }) |n| {
+        var a: [n]Limb = @splat(max);
+        var b: [n]Limb = @splat(max);
+        var p_fast: [2 * n]Limb = undefined;
+        var p_ref: [2 * n]Limb = @splat(0);
+        const hi = mul.mulBasecase(&p_fast, &a, &b);
+        try std.testing.expectEqual(p_fast[2 * n - 1], hi);
+        for (0..n) |j| {
+            p_ref[j + n] = mul.addMulLimb(p_ref[j .. j + n], &a, b[j]);
+        }
+        try std.testing.expectEqualSlices(Limb, &p_ref, &p_fast);
+
+        for (&a) |*v| v.* = rnd.int(Limb);
+        for (&b) |*v| v.* = rnd.int(Limb);
+        @memset(&p_ref, 0);
+        _ = mul.mulBasecase(&p_fast, &a, &b);
+        for (0..n) |j| {
+            p_ref[j + n] = mul.addMulLimb(p_ref[j .. j + n], &a, b[j]);
+        }
+        try std.testing.expectEqualSlices(Limb, &p_ref, &p_fast);
+    }
+
+    // 2. Threshold-coupled unbalanced SSA dispatch: s1 + s2 >= 2 * mul_schonhage_strassen_min, s2 >= 768
+    const n2: usize = @max(@as(usize, 768), thresholds.mul_schonhage_strassen_min / 2);
+    const n1: usize = 2 * thresholds.mul_schonhage_strassen_min;
+    const s1 = try alloc.alloc(Limb, n1);
+    defer alloc.free(s1);
+    const s2 = try alloc.alloc(Limb, n2);
+    defer alloc.free(s2);
+    const rp = try alloc.alloc(Limb, n1 + n2);
+    defer alloc.free(rp);
+    const rp_chunk = try alloc.alloc(Limb, n1 + n2);
+    defer alloc.free(rp_chunk);
+
+    for (s1) |*v| v.* = rnd.int(Limb);
+    for (s2) |*v| v.* = rnd.int(Limb);
+    _ = try mulDispatch(alloc, rp, s1, s2);
+
+    // Cross-check against explicit chunked mulEqualDispatch
+    @memset(rp_chunk, 0);
+    const tmp = try alloc.alloc(Limb, 2 * n2);
+    defer alloc.free(tmp);
+    var off: usize = 0;
+    while (off + n2 <= n1) : (off += n2) {
+        try mulEqualDispatch(alloc, tmp, s1[off .. off + n2], s2);
+        const c = add_sub.add(rp_chunk[off .. n1 + n2], rp_chunk[off .. n1 + n2], tmp);
+        try std.testing.expectEqual(@as(Limb, 0), c);
+    }
+    if (off < n1) {
+        const tail = n1 - off;
+        _ = try mulDispatch(alloc, tmp[0 .. n2 + tail], s2, s1[off..n1]);
+        const c = add_sub.add(rp_chunk[off .. n1 + n2], rp_chunk[off .. n1 + n2], tmp[0 .. n2 + tail]);
+        try std.testing.expectEqual(@as(Limb, 0), c);
+    }
+    try std.testing.expectEqualSlices(Limb, rp_chunk, rp);
 }

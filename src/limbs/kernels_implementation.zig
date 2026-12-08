@@ -359,6 +359,61 @@ noinline fn addmul4(
 /// `rp[0..s1n+1]`, and each subsequent row extends the initialized region without `@memset`.
 pub fn mulBasecase(noalias rp: [*]Limb, noalias s1: [*]const Limb, s1n: usize, noalias s2: [*]const Limb, s2n: usize) Limb {
     std.debug.assert(s1n >= s2n and s2n >= 1);
+    if (s1n == s2n and s1n <= 4) {
+        if (s1n == 1) {
+            const p: DoubleLimb = @as(DoubleLimb, s1[0]) * s2[0];
+            rp[0] = @truncate(p);
+            const hi: Limb = @truncate(p >> 64);
+            rp[1] = hi;
+            return hi;
+        }
+        if (s1n == 2) {
+            const a0 = s1[0];
+            const a1 = s1[1];
+            const b0 = s2[0];
+            const b1 = s2[1];
+            const r0: u256 = @as(u256, @as(DoubleLimb, a0) * b0) + (@as(u256, @as(DoubleLimb, a1) * b0) << 64);
+            const r1: u256 = @as(u256, @as(DoubleLimb, a0) * b1) + (@as(u256, @as(DoubleLimb, a1) * b1) << 64);
+            const total: u256 = r0 + (r1 << 64);
+            const out: [4]Limb = @bitCast(total);
+            inline for (0..4) |k| rp[k] = out[k];
+            return out[3];
+        }
+        if (s1n == 3) {
+            const a0 = s1[0];
+            const a1 = s1[1];
+            const a2 = s1[2];
+            const b0 = s2[0];
+            const b1 = s2[1];
+            const b2 = s2[2];
+            const r0: u256 = @as(u256, @as(DoubleLimb, a0) * b0) + (@as(u256, @as(DoubleLimb, a1) * b0) << 64) + (@as(u256, @as(DoubleLimb, a2) * b0) << 128);
+            const r1: u256 = @as(u256, @as(DoubleLimb, a0) * b1) + (@as(u256, @as(DoubleLimb, a1) * b1) << 64) + (@as(u256, @as(DoubleLimb, a2) * b1) << 128);
+            const r2: u256 = @as(u256, @as(DoubleLimb, a0) * b2) + (@as(u256, @as(DoubleLimb, a1) * b2) << 64) + (@as(u256, @as(DoubleLimb, a2) * b2) << 128);
+            const total: u384 = @as(u384, r0) + (@as(u384, r1) << 64) + (@as(u384, r2) << 128);
+            const out: [6]Limb = @bitCast(total);
+            inline for (0..6) |k| rp[k] = out[k];
+            return out[5];
+        }
+        // s1n == 4 (256-bit ECC / basecase leaf): register-resident accumulation with single output store.
+        const a0 = s1[0];
+        const a1 = s1[1];
+        const a2 = s1[2];
+        const a3 = s1[3];
+        const b0 = s2[0];
+        const b1 = s2[1];
+        const b2 = s2[2];
+        const b3 = s2[3];
+        const r0: u320 = @as(u320, @as(DoubleLimb, a0) * b0) + (@as(u320, @as(DoubleLimb, a1) * b0) << 64) + (@as(u320, @as(DoubleLimb, a2) * b0) << 128) + (@as(u320, @as(DoubleLimb, a3) * b0) << 192);
+        const r1: u320 = @as(u320, @as(DoubleLimb, a0) * b1) + (@as(u320, @as(DoubleLimb, a1) * b1) << 64) + (@as(u320, @as(DoubleLimb, a2) * b1) << 128) + (@as(u320, @as(DoubleLimb, a3) * b1) << 192);
+        const r2: u320 = @as(u320, @as(DoubleLimb, a0) * b2) + (@as(u320, @as(DoubleLimb, a1) * b2) << 64) + (@as(u320, @as(DoubleLimb, a2) * b2) << 128) + (@as(u320, @as(DoubleLimb, a3) * b2) << 192);
+        const r3: u320 = @as(u320, @as(DoubleLimb, a0) * b3) + (@as(u320, @as(DoubleLimb, a1) * b3) << 64) + (@as(u320, @as(DoubleLimb, a2) * b3) << 128) + (@as(u320, @as(DoubleLimb, a3) * b3) << 192);
+        const lo_sum: u384 = @as(u384, r0) + (@as(u384, r1) << 64);
+        const hi_sum: u384 = @as(u384, r2) + (@as(u384, r3) << 64);
+        const total: u512 = @as(u512, lo_sum) + (@as(u512, hi_sum) << 128);
+        const out: [8]Limb = @bitCast(total);
+        inline for (0..8) |k| rp[k] = out[k];
+        return out[7];
+    }
     rp[s1n] = mulLimbDisjoint(rp, s1, s1n, s2[0]);
     var j: usize = 1;
     while (j + 4 <= s2n) : (j += 4) {

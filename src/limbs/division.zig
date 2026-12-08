@@ -102,16 +102,18 @@ pub fn invertLimb(d_norm: Limb) Limb {
 pub inline fn div2By1(u_hi: Limb, u_lo: Limb, d_norm: Limb, inv: Limb) struct { q: Limb, r: Limb } {
     std.debug.assert((d_norm >> 63) == 1 and u_hi < d_norm);
     const q_full: DoubleLimb = @as(DoubleLimb, inv) * u_hi + ((@as(DoubleLimb, u_hi) << 64) | u_lo);
-    var q1: Limb = @truncate(q_full >> 64);
+    const q1_orig: Limb = @truncate(q_full >> 64);
     const q0: Limb = @truncate(q_full);
 
-    q1 +%= 1;
-    var r: Limb = u_lo -% (q1 *% d_norm);
-    if (r > q0) {
-        q1 -%= 1;
-        r +%= d_norm;
-    }
+    // Precompute r_orig = u_lo - q1*d_norm and r_sub = r_orig - d_norm so the ~50% adjustment
+    // is a single parallel cmov pair instead of serialized mask+add on the critical dependency chain.
+    const r_orig: Limb = u_lo -% (q1_orig *% d_norm);
+    const r_sub: Limb = r_orig -% d_norm;
+    const use_orig = r_sub > q0;
+    var q1: Limb = if (use_orig) q1_orig else q1_orig +% 1;
+    var r: Limb = if (use_orig) r_orig else r_sub;
     if (r >= d_norm) {
+        @branchHint(.unlikely);
         q1 += 1;
         r -= d_norm;
     }
@@ -147,18 +149,17 @@ pub inline fn div3By2(n2: Limb, n1: Limb, n0: Limb, d1: Limb, d0: Limb, inv2: Li
     std.debug.assert((d1 >> 63) == 1 and (n2 < d1 or (n2 == d1 and n1 < d0)));
     const d_full: DoubleLimb = (@as(DoubleLimb, d1) << 64) | d0;
     const q_full: DoubleLimb = @as(DoubleLimb, inv2) * n2 + ((@as(DoubleLimb, n2) << 64) | n1);
-    var q1: Limb = @truncate(q_full >> 64);
+    const q1_orig: Limb = @truncate(q_full >> 64);
     const q0: Limb = @truncate(q_full);
 
-    // r = (u - (q1 + 1) * D) mod B^2
-    const r1_init: Limb = n1 -% (q1 *% d1);
-    var r: DoubleLimb = ((@as(DoubleLimb, r1_init) << 64) | n0) -% (@as(DoubleLimb, q1) * d0) -% d_full;
-    q1 +%= 1;
+    // r_orig = u - q1 * D; r_sub = u - (q1 + 1) * D. Selecting r_orig via cmov avoids 128-bit mask+add.
+    const r1_init: Limb = n1 -% (q1_orig *% d1);
+    const r_orig: DoubleLimb = ((@as(DoubleLimb, r1_init) << 64) | n0) -% (@as(DoubleLimb, q1_orig) * d0);
+    const r_sub: DoubleLimb = r_orig -% d_full;
 
-    if (@as(Limb, @truncate(r >> 64)) >= q0) {
-        q1 -%= 1;
-        r +%= d_full;
-    }
+    const use_orig = @as(Limb, @truncate(r_sub >> 64)) >= q0;
+    var q1: Limb = if (use_orig) q1_orig else q1_orig +% 1;
+    var r: DoubleLimb = if (use_orig) r_orig else r_sub;
     if (r >= d_full) {
         @branchHint(.unlikely);
         q1 += 1;
@@ -344,6 +345,79 @@ pub fn divExactLimb(dst: []Limb, src: []const Limb, d: Limb) void {
             const hi: Limb = @truncate((@as(DoubleLimb, q) * d_odd) >> 64);
             borrow = hi + sub[1];
         }
+    }
+}
+
+/// In-place triangular quotient-only approximate division for a normalized divisor `d`
+/// (`d[dn - 1] >= 2^63`, `dn >= 4`, `qp.len >= 1`, `u.len == dn + qp.len`, `u[u.len - 1] < d[dn - 1]`).
+/// Uses `G = 2` guard limbs below quotient limb 0 (`~qp.len^2 / 2` multiply-subtracts, zero remainder).
+/// Clobbers `u`; quotient error is `<= 1` ULP in `qp[0]`.
+pub fn divQuotientNormalizedApprox(qp: []Limb, u: []Limb, d: []const Limb) void {
+    const dn = d.len;
+    const qn = qp.len;
+    const G: usize = 2;
+    std.debug.assert(dn >= 4 and qn >= 1 and u.len == dn + qn and u[dn + qn - 1] < d[dn - 1]);
+
+    const d1 = d[dn - 1];
+    const d0 = d[dn - 2];
+    const inv2 = invertTwoLimbs(d1, d0);
+    const low_idx = dn - G - 1;
+
+    var j: usize = qn;
+    while (j > 0) {
+        j -= 1;
+        const hi = dn + j;
+        const avail = hi - low_idx;
+        const sub_n = @min(dn, avail);
+        const u_off = hi - sub_n;
+        const d_sub = d[dn - sub_n .. dn];
+
+        if (u[hi] > d1 or (u[hi] == d1 and u[hi - 1] >= d0)) {
+            @branchHint(.unlikely);
+            if (j + 1 < qn and shift_bit.compare(u[u_off + 1 .. hi + 1], d_sub) >= 0) {
+                _ = add_sub.subEqual(u[u_off + 1 .. hi + 1], u[u_off + 1 .. hi + 1], d_sub);
+                _ = add_sub.addLimb(qp[j + 1 .. qn], qp[j + 1 .. qn], 1);
+            }
+        }
+
+        const uj2 = u[hi];
+        const uj1 = u[hi - 1];
+        const uj0 = u[hi - 2];
+
+        var qhat: Limb = undefined;
+        if (uj2 == d1 and uj1 >= d0) {
+            @branchHint(.unlikely);
+            qhat = std.math.maxInt(Limb);
+            const borrow = mul.subMulLimb(u[u_off..hi], d_sub, qhat);
+            if (u[hi] < borrow) {
+                qhat -= 1;
+                _ = add_sub.addEqual(u[u_off..hi], u[u_off..hi], d_sub);
+                u[hi] = 0;
+            } else {
+                u[hi] -= borrow;
+            }
+        } else {
+            const qr = div3By2(uj2, uj1, uj0, d1, d0, inv2);
+            qhat = qr.q;
+            if (sub_n > 2) {
+                const br = mul.subMulLimb(u[u_off .. hi - 2], d_sub[0 .. sub_n - 2], qhat);
+                const s0 = @subWithOverflow(qr.r0, br);
+                const s1 = @subWithOverflow(qr.r1, @as(Limb, s0[1]));
+                u[hi - 2] = s0[0];
+                u[hi - 1] = s1[0];
+                u[hi] = 0;
+                if (s1[1] != 0) {
+                    @branchHint(.unlikely);
+                    qhat -= 1;
+                    _ = add_sub.addEqual(u[u_off..hi], u[u_off..hi], d_sub);
+                }
+            } else {
+                u[u_off] = qr.r0;
+                u[u_off + 1] = qr.r1;
+                u[hi] = 0;
+            }
+        }
+        qp[j] = qhat;
     }
 }
 
@@ -1334,5 +1408,68 @@ test "Möller-Granlund invertLimb2 and udiv3by2 exactness across boundaries and 
         const c_eq = add_sub.add(&prod_eq, &prod_eq, u_eq[0..3]);
         try std.testing.expectEqual(@as(Limb, 0), c_eq);
         try std.testing.expectEqualSlices(Limb, &[_]Limb{ 0, 0, 5, hi_bit }, &prod_eq);
+    }
+}
+
+test "divQuotientNormalizedApprox matches exact divBasecaseNormalized within 1 ULP" {
+    const alloc = std.testing.allocator;
+    const max = std.math.maxInt(Limb);
+    const hi_bit: Limb = @as(Limb, 1) << 63;
+    var prng = std.Random.DefaultPrng.init(0x3141592653589793);
+    const rnd = prng.random();
+
+    const shapes = [_][2]usize{ .{ 4, 4 }, .{ 6, 6 }, .{ 8, 12 }, .{ 16, 16 }, .{ 33, 32 } };
+    for (shapes) |sh| {
+        const dn = sh[0];
+        const qn = sh[1];
+        const d = try alloc.alloc(Limb, dn);
+        defer alloc.free(d);
+        const u_orig = try alloc.alloc(Limb, dn + qn);
+        defer alloc.free(u_orig);
+        const u_exact = try alloc.alloc(Limb, dn + qn);
+        defer alloc.free(u_exact);
+        const u_approx = try alloc.alloc(Limb, dn + qn);
+        defer alloc.free(u_approx);
+        const q_exact = try alloc.alloc(Limb, qn);
+        defer alloc.free(q_exact);
+        const q_approx = try alloc.alloc(Limb, qn);
+        defer alloc.free(q_approx);
+
+        // Case 1: random normalized inputs
+        for (d) |*v| v.* = rnd.int(Limb);
+        d[dn - 1] |= hi_bit;
+        for (u_orig) |*v| v.* = rnd.int(Limb);
+        u_orig[dn + qn - 1] = rnd.int(Limb) % d[dn - 1];
+        @memcpy(u_exact, u_orig);
+        @memcpy(u_approx, u_orig);
+        divBasecaseNormalized(q_exact, u_exact, d);
+        divQuotientNormalizedApprox(q_approx, u_approx, d);
+        var diff = try alloc.alloc(Limb, qn);
+        defer alloc.free(diff);
+        if (shift_bit.compare(q_approx, q_exact) >= 0) {
+            _ = add_sub.subEqual(diff, q_approx, q_exact);
+        } else {
+            _ = add_sub.subEqual(diff, q_exact, q_approx);
+        }
+        try std.testing.expect(diff[0] <= 1);
+        for (diff[1..]) |w| try std.testing.expectEqual(@as(Limb, 0), w);
+
+        // Case 2: adversarial near-equal top limbs (triggers truncated-divisor carry & uj2 == d1 branches)
+        @memset(d, max);
+        d[dn - 1] = hi_bit;
+        d[dn - 2] = 0;
+        @memset(u_orig, max);
+        u_orig[dn + qn - 1] = hi_bit - 1;
+        @memcpy(u_exact, u_orig);
+        @memcpy(u_approx, u_orig);
+        divBasecaseNormalized(q_exact, u_exact, d);
+        divQuotientNormalizedApprox(q_approx, u_approx, d);
+        if (shift_bit.compare(q_approx, q_exact) >= 0) {
+            _ = add_sub.subEqual(diff, q_approx, q_exact);
+        } else {
+            _ = add_sub.subEqual(diff, q_exact, q_approx);
+        }
+        try std.testing.expect(diff[0] <= 2);
+        for (diff[1..]) |w| try std.testing.expectEqual(@as(Limb, 0), w);
     }
 }

@@ -237,7 +237,125 @@ pub fn mulU64(allocator: Allocator, rop: *MpfStruct, op1: *const MpfStruct, op2:
 }
 
 /// Floating-point division `rop = op1 / op2` (`mpf_div`), zero-padding the low dividend so
-/// `tdivQr` produces at least `allocCount(rop) + 1` quotient limbs. Asserts `op2 != 0`.
+/// Triangular quotient-only approximate division for `mpf_div` (`bn >= 3`, `p >= 3`, `p <= 256`):
+/// computes `qp[0 .. p + 1] ~= floor((a * B^(bn + p - a.len)) / b)` using `G = 2` guard limbs
+/// below limb `0` of the quotient (`~p^2 / 2` multiply-subtracts instead of `p^2`, zero remainder).
+/// Error is strictly `< 2 * p / B^2 << 1 ULP` in the 64-bit guard limb `qp[0]`.
+fn divQuotientApprox(
+    allocator: Allocator,
+    qp: []Limb,
+    a: []const Limb,
+    b: []const Limb,
+    p: usize,
+) Allocator.Error!void {
+    const bn = b.len;
+    const G: usize = 2;
+    const u_len = p + G;
+    std.debug.assert(bn >= 3 and p >= 3 and qp.len == p + 1);
+
+    var scratch = memory.ScratchBuffer(512).init(allocator);
+    defer scratch.deinit();
+    const mem = try scratch.slice((u_len + 1) + bn);
+    const u = mem[0 .. u_len + 1];
+    const d_norm = mem[u_len + 1 .. u_len + 1 + bn];
+
+    const shift: u6 = @intCast(@clz(b[bn - 1]));
+    if (shift == 0) {
+        @memcpy(d_norm, b);
+    } else {
+        _ = limbs_shift.shiftLeft(d_norm, b, shift);
+    }
+
+    if (a.len >= u_len) {
+        const a_top = a[a.len - u_len .. a.len];
+        if (shift == 0) {
+            @memcpy(u[0..u_len], a_top);
+            u[u_len] = 0;
+        } else {
+            u[u_len] = limbs_shift.shiftLeft(u[0..u_len], a_top, shift);
+        }
+    } else {
+        const z = u_len - a.len;
+        @memset(u[0..z], 0);
+        if (shift == 0) {
+            @memcpy(u[z..u_len], a);
+            u[u_len] = 0;
+        } else {
+            u[u_len] = limbs_shift.shiftLeft(u[z..u_len], a, shift);
+        }
+    }
+
+    const d1 = d_norm[bn - 1];
+    const d0 = d_norm[bn - 2];
+    const inv2 = limbs_div.invertTwoLimbs(d1, d0);
+
+    var j: usize = p + 1;
+    while (j > 0) {
+        j -= 1;
+        const hi = j + G; // 2 .. p + 2
+        const sub_n = @min(bn, hi);
+        const d_sub = d_norm[bn - sub_n .. bn];
+        const u_off = hi - sub_n;
+
+        // Guard against rare truncated-divisor carry (u[u_off+1..hi+1] >= d_sub when hi < bn).
+        if (u[hi] > d1 or (u[hi] == d1 and u[hi - 1] >= d0)) {
+            @branchHint(.unlikely);
+            if (j < p and limbs_shift.compare(u[u_off + 1 .. hi + 1], d_sub) >= 0) {
+                _ = limbs_add_sub.subEqual(u[u_off + 1 .. hi + 1], u[u_off + 1 .. hi + 1], d_sub);
+                const c_qp = limbs_add_sub.addLimb(qp[j + 1 .. p + 1], qp[j + 1 .. p + 1], 1);
+                std.debug.assert(c_qp == 0);
+            }
+        }
+
+        const uj2 = u[hi];
+        const uj1 = u[hi - 1];
+        const uj0 = u[hi - 2];
+
+        if (uj2 == 0 and uj1 < d1) {
+            qp[j] = 0;
+            continue;
+        }
+
+        var qhat: Limb = undefined;
+        if (uj2 == d1 and uj1 >= d0) {
+            @branchHint(.unlikely);
+            qhat = std.math.maxInt(Limb);
+            const borrow = limbs_mul.subMulLimb(u[u_off..hi], d_sub, qhat);
+            if (u[hi] < borrow) {
+                qhat -= 1;
+                _ = limbs_add_sub.addEqual(u[u_off..hi], u[u_off..hi], d_sub);
+                u[hi] = 0;
+            } else {
+                u[hi] -= borrow;
+            }
+        } else {
+            const qr = limbs_div.div3By2(uj2, uj1, uj0, d1, d0, inv2);
+            qhat = qr.q;
+            if (sub_n > 2) {
+                const br = limbs_mul.subMulLimb(u[u_off .. hi - 2], d_sub[0 .. sub_n - 2], qhat);
+                const s0 = @subWithOverflow(qr.r0, br);
+                const s1 = @subWithOverflow(qr.r1, @as(Limb, s0[1]));
+                u[hi - 2] = s0[0];
+                u[hi - 1] = s1[0];
+                u[hi] = 0;
+                if (s1[1] != 0) {
+                    @branchHint(.unlikely);
+                    qhat -= 1;
+                    _ = limbs_add_sub.addEqual(u[u_off..hi], u[u_off..hi], d_sub);
+                }
+            } else {
+                u[u_off] = qr.r0;
+                u[u_off + 1] = qr.r1;
+                u[hi] = 0;
+            }
+        }
+        qp[j] = qhat;
+    }
+}
+
+/// Floating-point division `rop = op1 / op2` (`mpf_div`).
+/// Uses triangular quotient-only division for small/medium precisions (`p_need <= 256`, `b.len >= 3`),
+/// and full `tdivQr` otherwise. Asserts `op2 != 0`.
 pub fn div(allocator: Allocator, rop: *MpfStruct, op1: *const MpfStruct, op2: *const MpfStruct) Allocator.Error!void {
     std.debug.assert(op2._mp_size != 0);
     if (op1._mp_size == 0) {
@@ -251,6 +369,19 @@ pub fn div(allocator: Allocator, rop: *MpfStruct, op1: *const MpfStruct, op2: *c
     const b_full = core.limbsConst(op2);
     const a = if (a_full.len > p_need + 1) a_full[a_full.len - (p_need + 1) ..] else a_full;
     const b = if (b_full.len > p_need + 1) b_full[b_full.len - (p_need + 1) ..] else b_full;
+
+    if (b.len >= 3 and p_need >= 3 and p_need <= 256) {
+        var q_stack: [258]Limb = undefined;
+        const q_buf = q_stack[0 .. p_need + 1];
+        try divQuotientApprox(allocator, q_buf, a, b, p_need);
+        core.setNormalizedLimbs(
+            rop,
+            q_buf,
+            op1._mp_exp - op2._mp_exp + 1,
+            core.isNegative(op1) != core.isNegative(op2),
+        );
+        return;
+    }
 
     const pad: usize = if (a.len < b.len + p_need) (b.len + p_need - a.len) else 0;
     const nn = a.len + pad;
@@ -326,16 +457,31 @@ pub fn sqrt(allocator: Allocator, rop: *MpfStruct, op: *const MpfStruct) Allocat
     const pad = target - a.len;
     const root_n = (target + 1) / 2;
 
-    var scratch = memory.ScratchBuffer(256).init(allocator);
+    // Normalize into 2*root_n limbs with top limb >= 2^62 and use remainder-free Newton sqrt.
+    const odd_t: bool = (target & 1) == 1;
+    const lz: usize = @clz(a[a.len - 1]);
+    const bit_sh: u6 = @intCast((lz / 2) * 2);
+    const sh: u6 = @intCast((if (odd_t) @as(usize, 32) else @as(usize, 0)) + (lz / 2));
+
+    var scratch = memory.ScratchBuffer(512).init(allocator);
     defer scratch.deinit();
-    const buf = try scratch.slice(target + root_n);
-    const u_buf = buf[0..target];
-    const root_buf = buf[target .. target + root_n];
+    const buf = try scratch.slice(2 * root_n + root_n);
+    const u_norm = buf[0 .. 2 * root_n];
+    const root_buf = buf[2 * root_n .. 3 * root_n];
 
-    if (pad > 0) @memset(u_buf[0..pad], 0);
-    @memcpy(u_buf[pad..target], a);
+    const u_pad = pad + @as(usize, @intFromBool(odd_t));
+    if (u_pad > 0) @memset(u_norm[0..u_pad], 0);
+    if (bit_sh == 0) {
+        @memcpy(u_norm[u_pad .. 2 * root_n], a);
+    } else {
+        const c_top = limbs_shift.shiftLeft(u_norm[u_pad .. 2 * root_n], a, bit_sh);
+        std.debug.assert(c_top == 0);
+    }
 
-    _ = try limbs_sqrt.sqrtRem(allocator, root_buf.ptr, null, u_buf);
+    try limbs_sqrt.sqrtApproxNormalized(allocator, root_buf, u_norm);
+    if (sh > 0) {
+        _ = limbs_shift.shiftRight(root_buf, root_buf, sh);
+    }
     const half_diff: i64 = @divExact(@as(i64, @intCast(target)) - exp_i64, 2);
     const exp_out: Exp = @intCast(@as(i64, @intCast(root_n)) - half_diff);
     core.setNormalizedLimbs(rop, root_buf, exp_out, false);
@@ -937,4 +1083,54 @@ test "mpf _mp_prec stored limb invariant" {
     const huge_shift: usize = @as(usize, 1) << (@bitSizeOf(usize) - 2);
     try mul2Exp(allocator, &x1, &tmp, huge_shift);
     try div2Exp(allocator, &x1, &tmp, huge_shift);
+}
+
+test "mpf divQuotientApprox and sqrtApproxNormalized accuracy across precisions and extremes" {
+    const allocator = std.testing.allocator;
+    const precs = [_]usize{ 64, 192, 256, 512, 4096 };
+    for (precs) |bits| {
+        var a: MpfStruct = undefined;
+        var b: MpfStruct = undefined;
+        var q: MpfStruct = undefined;
+        var check: MpfStruct = undefined;
+        try init_set.initPrecision(allocator, &a, bits);
+        defer init_set.clear(allocator, &a);
+        try init_set.initPrecision(allocator, &b, bits);
+        defer init_set.clear(allocator, &b);
+        try init_set.initPrecision(allocator, &q, bits);
+        defer init_set.clear(allocator, &q);
+        try init_set.initPrecision(allocator, &check, bits);
+        defer init_set.clear(allocator, &check);
+
+        // 1. a < b (zero top quotient limb) and a > b via random2 + div + mul roundtrip
+        try random2(allocator, &a, @intCast(bits / 64 + 1), 3);
+        try random2(allocator, &b, @intCast(bits / 64 + 1), 5);
+        try div(allocator, &q, &a, &b);
+        try mul(allocator, &check, &q, &b);
+        try std.testing.expect(try approxEqual(allocator, &check, &a, bits - 2));
+
+        // 2. Adversarial divisor near top-limb equality (exercises truncated-divisor carry/addback)
+        const bn: usize = @min(@as(usize, @intCast(b._mp_prec)), 6);
+        if (bn >= 3) {
+            const max = std.math.maxInt(Limb);
+            @memset(b._mp_d.?[0..bn], max);
+            b._mp_d.?[bn - 1] = 1;
+            b._mp_d.?[bn - 2] = 0;
+            b._mp_size = @intCast(bn);
+            b._mp_exp = 1;
+            @memset(a._mp_d.?[0..bn], max);
+            a._mp_size = @intCast(bn);
+            a._mp_exp = 1;
+            try div(allocator, &q, &a, &b);
+            try mul(allocator, &check, &q, &b);
+            try std.testing.expect(try approxEqual(allocator, &check, &a, bits - 2));
+        }
+
+        // 3. sqrt + square roundtrip
+        try random2(allocator, &a, @intCast(bits / 64 + 1), 4);
+        if (a._mp_size < 0) a._mp_size = -a._mp_size;
+        try sqrt(allocator, &q, &a);
+        try mul(allocator, &check, &q, &q);
+        try std.testing.expect(try approxEqual(allocator, &check, &a, bits - 2));
+    }
 }

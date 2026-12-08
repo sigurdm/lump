@@ -578,16 +578,29 @@ static void format_mpf(OutSink *s, const FmtSpec *sp, char conv, mpf_srcptr f) {
         }
     } else {
         mp_exp_t exp10 = 0;
-        char *raw = mpf_get_str(NULL, &exp10, 10, 0, f);
-        size_t raw_alloc = strlen(raw) + 1;
-        const char *src = raw;
+        char raw_stack[320];
+        char *raw = NULL;
+        size_t raw_alloc = 0;
+        if (mpf_get_prec(f) <= 512) {
+            raw = mpf_get_str(raw_stack, &exp10, 10, 0, f);
+        } else {
+            raw = mpf_get_str(NULL, &exp10, 10, 0, f);
+            raw_alloc = strlen(raw) + 1;
+        }
+        char *src = raw;
         if (src[0] == '-') src++;
         size_t src_len = strlen(src);
 
-        if (src_len > SIZE_MAX - 8) abort();
-        size_t work_cap = src_len + 8;
-        char *digs = (char *)mp_alloc(work_cap);
-        memcpy(digs, src, src_len + 1);
+        char *digs = NULL;
+        size_t work_cap = 0;
+        if (raw_alloc == 0 && src_len + 8 <= sizeof(raw_stack) - (size_t)(src - raw_stack)) {
+            digs = src;
+        } else {
+            if (src_len > SIZE_MAX - 8) abort();
+            work_cap = src_len + 8;
+            digs = (char *)mp_alloc(work_cap);
+            memcpy(digs, src, src_len + 1);
+        }
         size_t dlen = src_len;
 
         char eff_conv = conv;
@@ -742,8 +755,8 @@ static void format_mpf(OutSink *s, const FmtSpec *sp, char conv, mpf_srcptr f) {
             }
         }
 
-        mp_free(digs, work_cap);
-        mp_free(raw, raw_alloc);
+        if (work_cap > 0) mp_free(digs, work_cap);
+        if (raw_alloc > 0) mp_free(raw, raw_alloc);
     }
 
     size_t blen = body.total;

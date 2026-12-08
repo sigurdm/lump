@@ -12,6 +12,8 @@
 const std = @import("std");
 const types = @import("../types.zig");
 const memory = @import("../memory.zig");
+const limbs_mul = @import("../limbs/multiplication.zig");
+const limbs_radix = @import("../limbs/radix_conversion.zig");
 const integer_core = @import("../integer/core.zig");
 const integer_init = @import("../integer/init_set.zig");
 const integer_arith = @import("../integer/arithmetic.zig");
@@ -543,6 +545,14 @@ pub fn getI64(op: *const MpfStruct) i64 {
     return -1 - @as(i64, @intCast((lo -% 1) & max_pos));
 }
 
+/// Precomputed powers of 10 fitting in `u64` (`10^0` .. `10^19`).
+const POW10_U64: [20]u64 = blk: {
+    var t: [20]u64 = undefined;
+    t[0] = 1;
+    for (1..20) |k| t[k] = t[k - 1] * 10;
+    break :blk t;
+};
+
 /// Encode digit value `d in 0..abs_base-1` into ASCII (`upper` applies for bases `<= 36`).
 fn encodeDigit(d: u8, abs_base: c_int, upper: bool) u8 {
     if (abs_base <= 36) {
@@ -643,10 +653,20 @@ pub fn extractDigitsAlloc(
         try integer_core.setMagnitude(allocator, &num, op._mp_d.?[0..n], false);
 
         if (scale_exp128 > 0) {
-            try integer_pow.u64PowU64(allocator, &pow_b, @intCast(abs_base_u), @intCast(scale_exp128));
-            try integer_arith.mul(allocator, &num, &num, &pow_b);
+            const se: usize = @intCast(scale_exp128);
+            if (abs_base_u == 10 and se <= 19) {
+                try integer_arith.mulU64(allocator, &num, &num, POW10_U64[se]);
+            } else {
+                try integer_pow.u64PowU64(allocator, &pow_b, @intCast(abs_base_u), @intCast(se));
+                try integer_arith.mul(allocator, &num, &num, &pow_b);
+            }
         } else if (scale_exp128 < 0) {
-            try integer_pow.u64PowU64(allocator, &den, @intCast(abs_base_u), @intCast(-scale_exp128));
+            const se: usize = @intCast(-scale_exp128);
+            if (abs_base_u == 10 and se <= 19) {
+                try integer_init.setU64(allocator, &den, POW10_U64[se]);
+            } else {
+                try integer_pow.u64PowU64(allocator, &den, @intCast(abs_base_u), @intCast(se));
+            }
         }
 
         if (shift2_128 > 0) {
@@ -786,6 +806,128 @@ pub fn extractDigitsAlloc(
     return .{ .digits = out, .neg = neg, .exp = types.clampCast(i64, out_exp128) };
 }
 
+/// Zero-allocation stack fast path for base-10 `formatStringC` when `op` has small limb count
+/// (`n <= 16`), non-negative decimal scale (`0 <= scale_exp <= 192`), and non-positive binary
+/// shift (`-1024 <= shift2 <= 0`, always a multiple of 64 so `den = B^shift_limbs`).
+/// Returns `null` when preconditions are not met so caller falls back to `extractDigitsAlloc`.
+fn formatDecimalFastC(
+    allocator: Allocator,
+    str_opt: ?[*]u8,
+    expptr: *Exp,
+    n_digits_in: usize,
+    op: *const MpfStruct,
+) Allocator.Error!?[*:0]u8 {
+    const n = core.magnitudeLength(op);
+    if (n == 0 or n > 16) return null;
+
+    const shift2_128: i128 = (@as(i128, op._mp_exp) - @as(i128, @intCast(n))) * 64;
+    if (shift2_128 > 0 or shift2_128 < -1024) return null;
+    const shift_limbs: usize = @intCast(-@divExact(shift2_128, 64));
+
+    const b_exp128: i128 = @as(i128, op._mp_exp) * 64 - @as(i128, @clz(op._mp_d.?[n - 1]));
+    const log2_10: f64 = comptime @log2(@as(f64, 10.0));
+    const exp_est128: i128 = @intFromFloat(@ceil(@as(f64, @floatFromInt(b_exp128)) / log2_10));
+    const max_digits_prec: usize = @as(usize, @intFromFloat(@ceil(@as(f64, @floatFromInt(getPrecision(op))) / log2_10))) + 2;
+    const target_digits: usize = if (n_digits_in == 0) max_digits_prec else n_digits_in;
+    if (target_digits == 0 or target_digits > 256) return null;
+
+    var scale_exp128: i128 = @as(i128, @intCast(target_digits)) - exp_est128;
+    if (scale_exp128 < 0 or scale_exp128 > 192) return null;
+
+    var num: [32]Limb = undefined;
+    @memcpy(num[0..n], op._mp_d.?[0..n]);
+    var num_len: usize = n;
+
+    var rem_exp: usize = @intCast(scale_exp128);
+    while (rem_exp > 0) {
+        const step: usize = @min(rem_exp, 19);
+        const c = limbs_mul.mulLimb(num[0..num_len], num[0..num_len], POW10_U64[step]);
+        if (c != 0) {
+            if (num_len >= num.len) return null;
+            num[num_len] = c;
+            num_len += 1;
+        }
+        rem_exp -= step;
+    }
+
+    while (num_len <= shift_limbs) {
+        const c = limbs_mul.mulLimb(num[0..num_len], num[0..num_len], 10);
+        if (c != 0) {
+            if (num_len >= num.len) return null;
+            num[num_len] = c;
+            num_len += 1;
+        }
+        scale_exp128 += 1;
+    }
+
+    const q_len = num_len - shift_limbs;
+    var q_work: [32]Limb = undefined;
+    @memcpy(q_work[0..q_len], num[shift_limbs..num_len]);
+
+    var raw_digits: [640]u8 = undefined;
+    if (limbs_radix.sizeInBase(q_work[0..q_len], 10) > raw_digits.len) return null;
+    var ndigits = try limbs_radix.formatDigits(allocator, &raw_digits, 10, q_work[0..q_len]);
+
+    while (ndigits < target_digits) {
+        if (ndigits >= raw_digits.len) return null;
+        if (shift_limbs == 0) {
+            raw_digits[ndigits] = 0;
+        } else {
+            raw_digits[ndigits] = @intCast(limbs_mul.mulLimb(num[0..shift_limbs], num[0..shift_limbs], 10));
+        }
+        ndigits += 1;
+        scale_exp128 += 1;
+    }
+
+    var round_up = false;
+    if (ndigits == target_digits) {
+        round_up = (shift_limbs > 0) and ((num[shift_limbs - 1] >> 63) != 0);
+    } else {
+        const extra_cnt = ndigits - target_digits;
+        // For even base 10, floor((r_q * 2^s + rem) * 2 / (10^extra * 2^s)) >= 1 iff first trimmed digit >= 5.
+        round_up = raw_digits[target_digits] >= 5;
+        ndigits = target_digits;
+        scale_exp128 -= @intCast(extra_cnt);
+    }
+
+    var out_exp128: i128 = @as(i128, @intCast(ndigits)) - scale_exp128;
+    var used_len = ndigits;
+    if (round_up and used_len > 0) {
+        var idx: usize = used_len;
+        var carry: u8 = 1;
+        while (idx > 0 and carry > 0) {
+            idx -= 1;
+            const dv = raw_digits[idx] + carry;
+            if (dv >= 10) {
+                raw_digits[idx] = 0;
+            } else {
+                raw_digits[idx] = dv;
+                carry = 0;
+            }
+        }
+        if (carry > 0) {
+            raw_digits[0] = 1;
+            used_len = 1;
+            out_exp128 += 1;
+        }
+    }
+
+    while (used_len > 0 and raw_digits[used_len - 1] == 0) {
+        used_len -= 1;
+    }
+
+    const neg = core.isNegative(op);
+    expptr.* = types.clampCast(Exp, out_exp128);
+    const sign_len: usize = @intFromBool(neg);
+    const out = str_opt orelse try memory.allocBytes(allocator, sign_len + used_len + 1);
+    if (neg) out[0] = '-';
+    for (0..used_len) |k| {
+        out[sign_len + k] = '0' + raw_digits[k];
+    }
+    out[sign_len + used_len] = 0;
+    return @ptrCast(out);
+}
+
 /// Format `op` as NUL-terminated mantissa string (without radix point, writing leading exponent
 /// into `*expptr`, empty string `""` and `*expptr = 0` when zero; `mpf_get_str`).
 pub fn formatStringC(
@@ -801,6 +943,12 @@ pub fn formatStringC(
         const out = str_opt orelse try memory.allocBytes(allocator, 1);
         out[0] = 0;
         return @ptrCast(out);
+    }
+
+    if (base_in == 0 or base_in == 10 or base_in == -10) {
+        if (try formatDecimalFastC(allocator, str_opt, expptr, n_digits_in, op)) |fast_out| {
+            return fast_out;
+        }
     }
 
     const res = try extractDigitsAlloc(allocator, base_in, n_digits_in, op);
@@ -1088,4 +1236,47 @@ test "mpf getDigitsAlloc power-of-2 vs power-of-10 boundaries, odd bases, and ov
     var c_huge_e: types.Exponent = 0;
     _ = c_getD2exp(&c_huge_e, &huge_f);
     try std.testing.expectEqual(std.math.maxInt(types.Exponent), c_huge_e);
+}
+
+test "formatDecimalFastC matches extractDigitsAlloc across rounding, carry-out, and edge cases" {
+    const alloc = std.testing.allocator;
+    var f: MpfStruct = undefined;
+    try initPrecision(alloc, &f, 256);
+    defer clear(alloc, &f);
+
+    const cases = [_]struct { s: []const u8, nd: usize }{
+        .{ .s = "0.9999999999999999999999999999999999999999999999999", .nd = 10 }, // carry overflow -> "1", exp+1
+        .{ .s = "-9.99999999999999999999999999999", .nd = 6 }, // negative carry overflow
+        .{ .s = "123456789012345678901234567890.125", .nd = 0 }, // full precision
+        .{ .s = "8.0", .nd = 1 }, // [8,10) boundary
+        .{ .s = "512.0", .nd = 2 }, // [512,1000) boundary
+        .{ .s = "65536.0", .nd = 4 }, // [65536,100000) boundary
+        .{ .s = "0.00000000000000000000123456789", .nd = 8 }, // scale_exp > 19
+        .{ .s = "42", .nd = 5 }, // shift_limbs == 0, ndigits < target_digits
+        .{ .s = "0.3333333333333333333333333333333333333333333333333333333333333333", .nd = 60 },
+    };
+    var stack_buf: [512]u8 = undefined;
+    for (cases) |tc| {
+        try std.testing.expectEqual(ParseResult.ok, try parseSlice(alloc, &f, tc.s, 10));
+        const ref = try extractDigitsAlloc(alloc, 10, tc.nd, &f);
+        defer alloc.free(ref.digits);
+
+        var exp_stack: Exp = 0;
+        const c_stack = try formatStringC(alloc, &stack_buf, &exp_stack, 10, tc.nd, &f);
+        const s_stack = std.mem.span(c_stack);
+        try std.testing.expectEqual(types.clampCast(Exp, ref.exp), exp_stack);
+        if (ref.neg) {
+            try std.testing.expectEqual(@as(u8, '-'), s_stack[0]);
+            try std.testing.expectEqualStrings(ref.digits, s_stack[1..]);
+        } else {
+            try std.testing.expectEqualStrings(ref.digits, s_stack);
+        }
+
+        // Also exercise str_opt == null heap-alloc return path of formatDecimalFastC
+        var exp_heap: Exp = 0;
+        const c_heap = try formatStringC(alloc, null, &exp_heap, 0, tc.nd, &f);
+        defer memory.freeBytes(alloc, c_heap, std.mem.len(c_heap) + 1);
+        try std.testing.expectEqual(exp_stack, exp_heap);
+        try std.testing.expectEqualStrings(s_stack, std.mem.span(c_heap));
+    }
 }
