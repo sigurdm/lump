@@ -115,6 +115,18 @@ pub fn extendedGcd(
     return gcd_fast.extendedGcdFast(allocator, gp, sp, sn_out, up, vp);
 }
 
+/// Multi-limb extended GCD returning the cofactor of the second operand `vp` (`t * vp == g mod up`).
+pub fn extendedGcdSecondCofactor(
+    allocator: memory.Allocator,
+    gp: [*]Limb,
+    tp: [*]Limb,
+    tn_out: *Size,
+    up: []Limb,
+    vp: []Limb,
+) memory.Allocator.Error!usize {
+    return gcd_fast.extendedGcdSecondCofactor(allocator, gp, tp, tn_out, up, vp);
+}
+
 /// Sub-quadratic Jacobi symbol `(a / b) in {-1, 0, +1}` for positive `a` and odd positive `b`.
 pub fn jacobiFast(allocator: memory.Allocator, a: []const Limb, b: []const Limb) memory.Allocator.Error!c_int {
     return gcd_fast.jacobiFast(allocator, a, b);

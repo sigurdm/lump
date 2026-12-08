@@ -65,63 +65,76 @@ pub const LehmerMatrix = struct {
     steps: u32,
 };
 
-/// Möller (2010) 7-bit Jacobi state tracked across positive Euclidean quotient steps and row swaps.
-/// Invariant: at least one of `(u, v)` is odd; when `den_is_v == true`, tracks `(u / v)` (`v` odd),
-/// and when `den_is_v == false`, tracks `(v / u)` (`u` odd). Because it depends only on `(u mod 8, v mod 8)`
-/// and the sequence of `q mod 8` (never re-reading lower limbs during HGCD recursion), any accepted
-/// HGCD matrix whose final `(u', v') >= (0, 0)` with `u' > 0` updates the sign bit with 100% exactness.
+/// Comptime 1 KB branchless transition table for `JacobiState.step`.
+/// Index `(state7 << 3) | q_m8` where `state7 = (den_is_v << 6) | (u_m8 << 3) | v_m8`.
+/// Entry `(flip_neg << 7) | next_state7`, eliminating 5 unpredictable branches per Lehmer quotient.
+const JACOBI_STEP_LUT: [1024]u8 = blk: {
+    @setEvalBranchQuota(20000);
+    var lut: [1024]u8 = undefined;
+    for (0..128) |s7| {
+        const den_is_v = (s7 >> 6) != 0;
+        const u8_val: u3 = @truncate(s7 >> 3);
+        const v8_val: u3 = @truncate(s7);
+        for (0..8) |q_idx| {
+            const q_m8: u3 = @truncate(q_idx);
+            const vn8: u3 = u8_val -% (q_m8 *% v8_val);
+            var flip = false;
+            var next_den_is_v = false;
+            if (den_is_v) {
+                next_den_is_v = false;
+            } else if ((v8_val & 1) != 0) {
+                if ((u8_val & 3) == 3 and (v8_val & 3) == 3) flip = true;
+                next_den_is_v = false;
+            } else {
+                if ((v8_val & 3) == 2) {
+                    const two_u = (u8_val == 3 or u8_val == 5);
+                    const two_vn = (vn8 == 3 or vn8 == 5);
+                    if (two_u != two_vn) flip = !flip;
+                    if (v8_val == 6 and (q_m8 & 1) != 0) flip = !flip;
+                }
+                next_den_is_v = true;
+            }
+            lut[(s7 << 3) | q_idx] =
+                (@as(u8, @intFromBool(flip)) << 7) |
+                (@as(u8, @intFromBool(next_den_is_v)) << 6) |
+                (@as(u8, v8_val) << 3) |
+                @as(u8, vn8);
+        }
+    }
+    break :blk lut;
+};
+
+/// Möller (2010) 7-bit Jacobi state packed into one byte:
+/// bit 7 = `neg`, bit 6 = `den_is_v`, bits 5..3 = `u_m8`, bits 2..0 = `v_m8`.
+/// Updated branchlessly via `JACOBI_STEP_LUT` (1 L1 byte load + XOR per quotient).
 pub const JacobiState = struct {
-    u_m8: u3,
-    v_m8: u3,
-    den_is_v: bool,
-    neg: bool,
+    bits: u8,
 
     pub inline fn init(u_lo: Limb, v_lo: Limb, den_is_v: bool) JacobiState {
         return .{
-            .u_m8 = @truncate(u_lo),
-            .v_m8 = @truncate(v_lo),
-            .den_is_v = den_is_v,
-            .neg = false,
+            .bits = (@as(u8, @intFromBool(den_is_v)) << 6) |
+                (@as(u8, @as(u3, @truncate(u_lo))) << 3) |
+                @as(u8, @as(u3, @truncate(v_lo))),
         };
     }
 
-    pub inline fn swap(self: *JacobiState) void {
-        const tmp = self.u_m8;
-        self.u_m8 = self.v_m8;
-        self.v_m8 = tmp;
-        self.den_is_v = !self.den_is_v;
+    pub inline fn isNeg(self: JacobiState) bool {
+        return (self.bits >> 7) != 0;
     }
 
-    /// Update state for `(u, v) -> (v, u - q * v)` with `u > 0`, `v >= 0`, `u - q * v >= 0`.
+    pub inline fn denIsV(self: JacobiState) bool {
+        return ((self.bits >> 6) & 1) != 0;
+    }
+
+    pub inline fn swap(self: *JacobiState) void {
+        const b = self.bits;
+        self.bits = (b & 0x80) | ((b ^ 0x40) & 0x40) | ((b & 0x07) << 3) | ((b >> 3) & 0x07);
+    }
+
+    /// Branchless state update for `(u, v) -> (v, u - q * v)` with `u > 0`, `v >= 0`, `u - q * v >= 0`.
     pub inline fn step(self: *JacobiState, q_m8: u3) void {
-        const u8_val = self.u_m8;
-        const v8_val = self.v_m8;
-        const vn8: u3 = u8_val -% (q_m8 *% v8_val);
-
-        if (self.den_is_v) {
-            // v is odd; (u / v) = (v' / v), new denominator is u' = v (den_is_v = false)
-            self.den_is_v = false;
-        } else if ((v8_val & 1) != 0) {
-            // u and v both odd; (v / u) = (-1)^((u-1)/2 * (v-1)/2) * (v' / v)
-            if ((u8_val & 3) == 3 and (v8_val & 3) == 3) {
-                self.neg = !self.neg;
-            }
-            self.den_is_v = false;
-        } else {
-            // u odd, v even -> v' = u - q*v is odd, new denominator is v' (den_is_v = true)
-            if ((v8_val & 3) == 2) {
-                // v = 2 * w (w odd): factor (2/u)*(2/v') and (-1)^((w-1)/2 * q)
-                const two_u = (u8_val == 3 or u8_val == 5);
-                const two_vn = (vn8 == 3 or vn8 == 5);
-                if (two_u != two_vn) self.neg = !self.neg;
-                if (v8_val == 6 and (q_m8 & 1) != 0) self.neg = !self.neg;
-            }
-            // If 4 | v (e >= 2), both the quadratic reciprocity and (2/u)^e*(2/v')^e factors cancel to +1.
-            self.den_is_v = true;
-        }
-
-        self.u_m8 = v8_val;
-        self.v_m8 = vn8;
+        const entry = JACOBI_STEP_LUT[(@as(usize, self.bits & 0x7F) << 3) | q_m8];
+        self.bits = (self.bits & 0x80) ^ entry;
     }
 };
 
@@ -1317,7 +1330,7 @@ pub fn gcdFast(allocator: memory.Allocator, gp: [*]Limb, xp: []Limb, yp: []Limb)
     return 1;
 }
 
-/// Exact 128-bit Stein (1967) binary GCD, narrowing the inner loop to `u64` once `max(a, b) < 2^64`.
+/// Exact 128-bit branchless Stein (1967) binary GCD, narrowing the inner loop to `u64` once `max(a, b) < 2^64`.
 fn gcd128(a_in: u128, b_in: u128) u128 {
     if (a_in == 0) return b_in;
     if (b_in == 0) return a_in;
@@ -1325,57 +1338,54 @@ fn gcd128(a_in: u128, b_in: u128) u128 {
     var a: u128 = a_in >> @intCast(@ctz(a_in));
     var b: u128 = b_in >> @intCast(@ctz(b_in));
     while ((a | b) > std.math.maxInt(u64)) {
-        if (a > b) {
-            const tmp = a;
-            a = b;
-            b = tmp;
-        }
-        b -= a;
-        if (b == 0) return a << shift;
-        b >>= @intCast(@ctz(b));
+        const gt = a > b;
+        const min_ab = if (gt) b else a;
+        const diff = if (gt) (a -% b) else (b -% a);
+        a = min_ab;
+        if (diff == 0) return a << shift;
+        b = diff >> @intCast(@ctz(diff));
     }
 
     var a64: u64 = @intCast(a);
     var b64: u64 = @intCast(b);
     while (b64 != 0) {
-        if (a64 > b64) {
-            const tmp = a64;
-            a64 = b64;
-            b64 = tmp;
-        }
-        b64 -= a64;
-        if (b64 == 0) break;
-        b64 >>= @intCast(@ctz(b64));
+        const gt = a64 > b64;
+        const min_ab = if (gt) b64 else a64;
+        const diff = if (gt) (a64 -% b64) else (b64 -% a64);
+        a64 = min_ab;
+        if (diff == 0) break;
+        b64 = diff >> @intCast(@ctz(diff));
     }
     return @as(u128, a64) << shift;
 }
 
-/// Exact 128-bit Stein binary Jacobi symbol `(a_in / b_in)` with odd `b_in > 0` and initial sign `neg_in`.
-/// Narrows to `u64` once `max(a, b) < 2^64`. Zero divisions.
+/// Exact 128-bit branchless Stein binary Jacobi symbol `(a_in / b_in)` with odd `b_in > 0`
+/// and initial sign `neg_in`. Narrows to `u64` once `max(a, b) < 2^64`. Zero divisions and
+/// zero unpredictable inner branches.
 pub fn jacobi128Odd(a_in: u128, b_in: u128, neg_in: bool) c_int {
     std.debug.assert(b_in > 0 and (b_in & 1) == 1);
     var a = a_in;
     var b = b_in;
-    var neg = neg_in;
+    var neg_bit: u64 = @intFromBool(neg_in);
 
     while (a != 0 and (a | b) > std.math.maxInt(u64)) {
         const tz: u7 = @intCast(@ctz(a));
         a >>= tz;
-        if ((tz & 1) != 0) {
-            const b8: u3 = @truncate(b);
-            if (b8 == 3 or b8 == 5) neg = !neg;
-        }
-        if (a < b) {
-            if ((a & 3) == 3 and (b & 3) == 3) neg = !neg;
-            const tmp = a;
-            a = b;
-            b = tmp;
-        }
-        a -= b;
+        // (2 / b) == -1 iff b mod 8 in {3, 5}, i.e., bit 1 of (b ^ (b >> 1)) is 1.
+        const b_lo: u64 = @truncate(b);
+        neg_bit ^= ((b_lo ^ (b_lo >> 1)) >> 1) & @as(u64, tz) & 1;
+
+        const lt = a < b;
+        const a_lo: u64 = @truncate(a);
+        neg_bit ^= @as(u64, @intFromBool(lt)) & ((a_lo & b_lo) >> 1) & 1;
+        const next_b = if (lt) a else b;
+        const diff = if (lt) (b -% a) else (a -% b);
+        b = next_b;
+        a = diff;
     }
 
     if (a == 0) {
-        return if (b == 1) (if (neg) @as(c_int, -1) else 1) else 0;
+        return if (b == 1) (if (neg_bit != 0) @as(c_int, -1) else 1) else 0;
     }
 
     var a64: u64 = @intCast(a);
@@ -1383,19 +1393,16 @@ pub fn jacobi128Odd(a_in: u128, b_in: u128, neg_in: bool) c_int {
     while (a64 != 0) {
         const tz: u6 = @intCast(@ctz(a64));
         a64 >>= tz;
-        if ((tz & 1) != 0) {
-            const b8: u3 = @truncate(b64);
-            if (b8 == 3 or b8 == 5) neg = !neg;
-        }
-        if (a64 < b64) {
-            if ((a64 & 3) == 3 and (b64 & 3) == 3) neg = !neg;
-            const tmp = a64;
-            a64 = b64;
-            b64 = tmp;
-        }
-        a64 -= b64;
+        neg_bit ^= ((b64 ^ (b64 >> 1)) >> 1) & @as(u64, tz) & 1;
+
+        const lt = a64 < b64;
+        neg_bit ^= @as(u64, @intFromBool(lt)) & ((a64 & b64) >> 1) & 1;
+        const next_b = if (lt) a64 else b64;
+        const diff = if (lt) (b64 -% a64) else (a64 -% b64);
+        b64 = next_b;
+        a64 = diff;
     }
-    return if (b64 == 1) (if (neg) @as(c_int, -1) else 1) else 0;
+    return if (b64 == 1) (if (neg_bit != 0) @as(c_int, -1) else 1) else 0;
 }
 
 /// Sub-quadratic Jacobi symbol `(a_in / b_in) in {-1, 0, +1}` for positive `a_in` and odd positive `b_in`
@@ -1471,7 +1478,7 @@ pub fn jacobiFast(allocator: memory.Allocator, a_in: []const Limb, b_in: []const
         if (u.len == 2) {
             const ua: u128 = (@as(u128, u[1]) << 64) | u[0];
             const va: u128 = (@as(u128, v[1]) << 64) | v[0];
-            return if (jac.den_is_v) jacobi128Odd(ua, va, jac.neg) else jacobi128Odd(va, ua, jac.neg);
+            return if (jac.denIsV()) jacobi128Odd(ua, va, jac.isNeg()) else jacobi128Odd(va, ua, jac.isNeg());
         }
 
         // Half-GCD outer step when both operands are large and balanced
@@ -1514,7 +1521,7 @@ pub fn jacobiFast(allocator: memory.Allocator, a_in: []const Limb, b_in: []const
                         if (max_new < u.len or (max_new == u.len and cmpMag(if (ru.len >= rv.len) ru_tmp[0..ru.len] else rv_tmp[0..rv.len], u) == .lt)) {
                             jac = jac_try;
                             if (rv.len == 0) {
-                                return if (ru.len == 1 and ru_tmp[0] == 1) (if (jac.neg) @as(c_int, -1) else 1) else 0;
+                                return if (ru.len == 1 and ru_tmp[0] == 1) (if (jac.isNeg()) @as(c_int, -1) else 1) else 0;
                             }
                             @memcpy(u_buf[0..ru.len], ru_tmp[0..ru.len]);
                             @memcpy(v_buf[0..rv.len], rv_tmp[0..rv.len]);
@@ -1535,7 +1542,7 @@ pub fn jacobiFast(allocator: memory.Allocator, a_in: []const Limb, b_in: []const
                 const next_uv = applyLehmerUV(u_alt, v_alt, u, v, mat);
                 jac = jac_try;
                 if (next_uv.v_len == 0) {
-                    return if (next_uv.u_len == 1 and u_alt[0] == 1) (if (jac.neg) @as(c_int, -1) else 1) else 0;
+                    return if (next_uv.u_len == 1 and u_alt[0] == 1) (if (jac.isNeg()) @as(c_int, -1) else 1) else 0;
                 }
                 const old_u_buf = u_buf;
                 const old_v_buf = v_buf;
@@ -1554,7 +1561,7 @@ pub fn jacobiFast(allocator: memory.Allocator, a_in: []const Limb, b_in: []const
         const rn = normalizeLen(r_buf[0..v.len]);
         jac.step(@truncate(q_buf[0]));
         if (rn == 0) {
-            return if (v.len == 1 and v[0] == 1) (if (jac.neg) @as(c_int, -1) else 1) else 0;
+            return if (v.len == 1 and v[0] == 1) (if (jac.isNeg()) @as(c_int, -1) else 1) else 0;
         }
         @memcpy(u_buf[0..rn], r_buf[0..rn]);
         u = v;
@@ -1566,11 +1573,11 @@ pub fn jacobiFast(allocator: memory.Allocator, a_in: []const Limb, b_in: []const
 
     // v.len == 1 finish via single-pass mod1 + 64-bit Stein-Jacobi
     const v0 = v[0];
-    if (jac.den_is_v) {
+    if (jac.denIsV()) {
         const r = div.modLimb(u, v0);
-        return jacobi128Odd(r, v0, jac.neg);
+        return jacobi128Odd(r, v0, jac.isNeg());
     }
-    var neg = jac.neg;
+    var neg = jac.isNeg();
     const tz: u6 = @intCast(@ctz(v0));
     const v_odd = v0 >> tz;
     if ((tz & 1) != 0) {
@@ -1603,11 +1610,34 @@ fn divModGcd1(xp: []const Limb, ylimb: Limb) Limb {
 }
 
 /// Exact Half-GCD + Lehmer extended GCD (`gcdextFast`) matching canonical `mpn_gcdext` semantics.
-/// Maintains exact Bézout invariants `s_i * U + t_i * V = r_i` via 2-vector cofactor tracking
-/// (`|r0, r1|`, `|s0, s1|`) across Half-GCD steps (accepted only when `ru, rv >= 0` so canonical
-/// sign and minimal bound `|s| <= V / (2g)` are preserved), Lehmer steps, and Euclidean fallback.
-/// Writes `g` to `gp`, `|s|` to `sp`, signed length of `s` to `sn_out`, and returns `g.len`.
+/// Writes `g` to `gp`, `|s|` (cofactor of `up`) to `sp`, signed length of `s` to `sn_out`, and returns `g.len`.
 pub fn extendedGcdFast(
+    allocator: memory.Allocator,
+    gp: [*]Limb,
+    sp: [*]Limb,
+    sn_out: *Size,
+    up: []Limb,
+    vp: []Limb,
+) memory.Allocator.Error!usize {
+    return extendedGcdFastImpl(false, allocator, gp, sp, sn_out, up, vp);
+}
+
+/// Exact Half-GCD + Lehmer extended GCD returning the cofactor `t` of the SECOND operand `vp`
+/// (`t * vp == g (mod up)`, `|t| <= up`, `up.len >= vp.len >= 1`). Used by `mpz_invert` to compute
+/// `a^(-1) mod m` directly without back-solving `(g - m * s) / a`.
+pub fn extendedGcdSecondCofactor(
+    allocator: memory.Allocator,
+    gp: [*]Limb,
+    tp: [*]Limb,
+    tn_out: *Size,
+    up: []Limb,
+    vp: []Limb,
+) memory.Allocator.Error!usize {
+    return extendedGcdFastImpl(true, allocator, gp, tp, tn_out, up, vp);
+}
+
+fn extendedGcdFastImpl(
+    comptime want_second: bool,
     allocator: memory.Allocator,
     gp: [*]Limb,
     sp: [*]Limb,
@@ -1620,11 +1650,12 @@ pub fn extendedGcdFast(
     std.debug.assert(un >= vn and vn >= 1);
     std.debug.assert(up[un - 1] != 0 and vp[vn - 1] != 0);
 
-    const s_cap = vn + 2;
+    const s_cap = (if (want_second) un else vn) + 2;
     const q_cap = un + 1;
     const p_cap = q_cap + s_cap;
     const uv_cap = un + 2;
-    const total = uv_cap * 4 + q_cap + s_cap * 4 + p_cap + uv_cap * 2;
+    const t_cap = @max(uv_cap, s_cap + 1);
+    const total = uv_cap * 4 + q_cap + s_cap * 4 + p_cap + t_cap * 2;
 
     var scratch: memory.ScratchBuffer(512) = .init(allocator);
     defer scratch.deinit();
@@ -1651,9 +1682,9 @@ pub fn extendedGcdFast(
     off += s_cap;
     const prod_buf = buf[off .. off + p_cap];
     off += p_cap;
-    const t1_buf = buf[off .. off + uv_cap];
-    off += uv_cap;
-    const t2_buf = buf[off .. off + uv_cap];
+    const t1_buf = buf[off .. off + t_cap];
+    off += t_cap;
+    const t2_buf = buf[off .. off + t_cap];
 
     @memcpy(r0_buf[0..un], up);
     @memcpy(r1_buf[0..vn], vp);
@@ -1665,9 +1696,17 @@ pub fn extendedGcdFast(
     var r0: []Limb = r0_storage[0..un];
     var r1: []Limb = r1_storage[0..vn];
 
-    s0_buf[0] = 1;
-    var s0 = SignedBuf{ .limbs = s0_buf, .len = 1, .neg = false };
-    var s1 = SignedBuf{ .limbs = s1_buf, .len = 0, .neg = false };
+    var s0: SignedBuf = undefined;
+    var s1: SignedBuf = undefined;
+    if (want_second) {
+        s1_buf[0] = 1;
+        s0 = SignedBuf{ .limbs = s0_buf, .len = 0, .neg = false };
+        s1 = SignedBuf{ .limbs = s1_buf, .len = 1, .neg = false };
+    } else {
+        s0_buf[0] = 1;
+        s0 = SignedBuf{ .limbs = s0_buf, .len = 1, .neg = false };
+        s1 = SignedBuf{ .limbs = s1_buf, .len = 0, .neg = false };
+    }
     var s2_storage: []Limb = s2_buf;
     var s3_storage: []Limb = s3_buf;
 
@@ -1709,10 +1748,27 @@ pub fn extendedGcdFast(
                             q = u64v / v64v;
                             r_val = u64v - q * v64v;
                         } else {
-                            const q128 = u_cur / v_cur;
-                            if (q128 >= lim63) break;
-                            q = @truncate(q128);
-                            r_val = u_cur - q128 * v_cur;
+                            const v_bits: u8 = 128 - @as(u8, @clz(v_cur));
+                            const u_bits: u8 = 128 - @as(u8, @clz(u_cur));
+                            if (u_bits - v_bits >= 63) break;
+                            if (v_bits > 32 and u_bits - v_bits < 30) {
+                                const rsh: u7 = @intCast(v_bits - 32);
+                                const v_32: u64 = @truncate(v_cur >> rsh);
+                                const u_64: u64 = @truncate(u_cur >> rsh);
+                                var q_est: u64 = u_64 / v_32;
+                                var prod: u128 = @as(u128, q_est) * v_cur;
+                                if (prod > u_cur) {
+                                    q_est -= 1;
+                                    prod -= v_cur;
+                                }
+                                q = q_est;
+                                r_val = u_cur - prod;
+                            } else {
+                                const q128 = u_cur / v_cur;
+                                if (q128 >= lim63) break;
+                                q = @truncate(q128);
+                                r_val = u_cur - q128 * v_cur;
+                            }
                         }
                     }
                     const n10: u128 = @as(u128, m00) + @as(u128, q) * m10;
@@ -1934,7 +1990,7 @@ pub fn extendedGcdFast(
             const b_signed = SignedBuf{ .limbs = b_buf, .len = b_len, .neg = b_neg };
 
             const s_final = try linearCombSigned(allocator, comb_out, a_signed, s0, b_signed, s1, comb_p1, comb_p2);
-            std.debug.assert(s_final.len <= vn + 1);
+            std.debug.assert(s_final.len <= (if (want_second) un else vn) + 1);
 
             @memcpy(gp[0..g_len], sub_g[0..g_len]);
             if (s_final.len > 0) {
@@ -2320,4 +2376,123 @@ test "regression: jacobiFast matches naiveJacobiOracle on fuzzer counterexample"
     // Direct jacobi128Odd checks when common divisor exceeds 64 bits with low 64 bits == 1
     try std.testing.expectEqual(@as(c_int, 0), jacobi128Odd(0, (@as(u128, 1) << 64) | 1, false));
     try std.testing.expectEqual(@as(c_int, 0), jacobi128Odd((@as(u128, 3) << 64) | 3, (@as(u128, 1) << 64) | 1, false));
+}
+
+test "JACOBI_STEP_LUT matches exact integer Jacobi symbol across all 1024 transitions" {
+    // Exhaustively test every valid (u_m8, v_m8, den_is_v, q_m8) transition on concrete odd-denominator
+    // integers so any sign/state bug in JACOBI_STEP_LUT is caught against direct jacobi128Odd.
+    for (0..128) |s7| {
+        const den_is_v = (s7 >> 6) != 0;
+        const u8_val: u64 = (s7 >> 3) & 7;
+        const v8_val: u64 = s7 & 7;
+        // Require the active denominator to be odd (invariant of JacobiState).
+        if (den_is_v and (v8_val & 1) == 0) continue;
+        if (!den_is_v and (u8_val & 1) == 0) continue;
+        // Choose concrete u > q*v + 16 with u == u8_val (mod 8), v == v8_val (mod 8)
+        const v_val: u64 = 16 + v8_val;
+        for (0..8) |q_idx| {
+            const q_val: u64 = 8 + q_idx;
+            const r_m8: u64 = (u8_val + 64 - ((q_idx * v8_val) & 7)) & 7;
+            const r_val: u64 = 16 + r_m8;
+            const u_val: u64 = q_val * v_val + r_val;
+            try std.testing.expectEqual(u8_val, u_val & 7);
+            try std.testing.expectEqual(v8_val, v_val & 7);
+            try std.testing.expectEqual(r_m8, r_val & 7);
+
+            const before = if (den_is_v) jacobi128Odd(u_val, v_val, false) else jacobi128Odd(v_val, u_val, false);
+            var st = JacobiState.init(u_val, v_val, den_is_v);
+            st.step(@truncate(q_val));
+            try std.testing.expectEqual(@as(u8, @truncate(v_val & 7)), (st.bits >> 3) & 7);
+            try std.testing.expectEqual(@as(u8, @truncate(r_val & 7)), st.bits & 7);
+
+            // Compute exact Jacobi after step (v_val, r_val) using st.denIsV() and st.isNeg()
+            const after: c_int = if (st.denIsV())
+                jacobi128Odd(v_val, r_val, st.isNeg())
+            else blk: {
+                // Only valid when new denominator v_val is odd
+                if ((v_val & 1) == 0) continue;
+                break :blk jacobi128Odd(r_val, v_val, st.isNeg());
+            };
+            // When den_is_v becomes true on even v_val, r_val must be odd (since u_val was odd & v_val even)
+            try std.testing.expectEqual(before, after);
+        }
+    }
+    // Also verify swap preserves (a/b) representation and flips denIsV
+    var sw = JacobiState.init(11, 13, true);
+    sw.swap();
+    try std.testing.expect(!sw.denIsV());
+    try std.testing.expectEqual(@as(u8, 5), (sw.bits >> 3) & 7);
+    try std.testing.expectEqual(@as(u8, 3), sw.bits & 7);
+}
+
+test "extendedGcdSecondCofactor satisfies t*v == g (mod u) across Lehmer and HGCD tiers" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7711aa22bb33cc44);
+    const rnd = prng.random();
+    const hgcd_n: usize = thresholds.gcd_half_min + 20;
+    const sizes = [_][2]usize{
+        .{ 4, 4 },
+        .{ 4, 2 },
+        .{ 25, 24 },
+        .{ hgcd_n, hgcd_n },
+        .{ hgcd_n + 5, hgcd_n - 3 },
+    };
+    for (sizes) |sz| {
+        const un = sz[0];
+        const vn = sz[1];
+        const u = try alloc.alloc(Limb, un);
+        defer alloc.free(u);
+        const v = try alloc.alloc(Limb, vn);
+        defer alloc.free(v);
+        const u_orig = try alloc.alloc(Limb, un);
+        defer alloc.free(u_orig);
+        const v_orig = try alloc.alloc(Limb, vn);
+        defer alloc.free(v_orig);
+        const g = try alloc.alloc(Limb, un);
+        defer alloc.free(g);
+        const t = try alloc.alloc(Limb, un + 2);
+        defer alloc.free(t);
+
+        for (u) |*x| x.* = rnd.int(Limb);
+        for (v) |*x| x.* = rnd.int(Limb);
+        u[un - 1] |= 1;
+        v[vn - 1] |= 1;
+        if (un == vn and cmpMag(u, v) == .lt) {
+            for (0..un) |i| std.mem.swap(Limb, &u[i], &v[i]);
+        }
+        @memcpy(u_orig, u);
+        @memcpy(v_orig, v);
+
+        var tn: Size = 0;
+        const g_len = try extendedGcdSecondCofactor(alloc, g.ptr, t.ptr, &tn, u, v);
+        try std.testing.expect(g_len >= 1);
+        const t_neg = tn < 0;
+        const t_len: usize = @intCast(if (t_neg) -tn else tn);
+        try std.testing.expect(t_len <= un + 1);
+
+        // Verify t * v_orig == g (mod u_orig): compute |t| * v_orig mod u_orig
+        const prod = try alloc.alloc(Limb, t_len + vn + 1);
+        defer alloc.free(prod);
+        const p_len = if (t_len > 0) try mulMulti(alloc, prod, t[0..t_len], v_orig) else 0;
+        const rem = try alloc.alloc(Limb, un);
+        defer alloc.free(rem);
+        const q_tmp = try alloc.alloc(Limb, @max(p_len, un) + 1);
+        defer alloc.free(q_tmp);
+        var r_len: usize = 0;
+        if (p_len >= un) {
+            try div.divRem(alloc, q_tmp.ptr, rem.ptr, 0, prod[0..p_len], u_orig);
+            r_len = normalizeLen(rem[0..un]);
+        } else if (p_len > 0) {
+            @memcpy(rem[0..p_len], prod[0..p_len]);
+            r_len = p_len;
+        }
+        if (t_neg and r_len > 0) {
+            // (-|t| * v) mod u = u - rem
+            _ = add_sub.sub(rem[0..un], u_orig, rem[0..r_len]);
+            r_len = normalizeLen(rem[0..un]);
+        }
+        // Check r == g (mod u_orig)
+        const g_mod_len = if (g_len == un and cmpMag(g[0..g_len], u_orig) == .eq) 0 else g_len;
+        try std.testing.expectEqualSlices(Limb, g[0..g_mod_len], rem[0..r_len]);
+    }
 }

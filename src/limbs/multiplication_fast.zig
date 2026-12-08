@@ -2071,3 +2071,33 @@ test "unbalanced SSA mulDispatch and register-resident small mulBasecase match r
     }
     try std.testing.expectEqualSlices(Limb, rp_chunk, rp);
 }
+
+test "squareBasecase 8-limb 2x4 block fast path matches mulBasecase" {
+    const max = std.math.maxInt(Limb);
+    var a: [8]Limb = undefined;
+    var sq_fast: [16]Limb = undefined;
+    var sq_ref: [16]Limb = undefined;
+
+    const patterns = [_][8]Limb{
+        .{ max, max, max, max, max, max, max, max },
+        .{ 1, 0, 0, 0, 0, 0, 0, 1 },
+        .{ 0, 0, 0, 0, 0, 0, 0, max },
+        .{ max, max, max, max, 0, 0, 0, 0 },
+        .{ 0x5555555555555555, 0xaaaaaaaaaaaaaaaa, 0x5555555555555555, 0xaaaaaaaaaaaaaaaa, 0x5555555555555555, 0xaaaaaaaaaaaaaaaa, 0x5555555555555555, 0xaaaaaaaaaaaaaaaa },
+    };
+    for (patterns) |pat| {
+        a = pat;
+        mul.squareBasecase(&sq_fast, &a);
+        _ = mul.mulBasecase(&sq_ref, &a, &a);
+        try std.testing.expectEqualSlices(Limb, &sq_ref, &sq_fast);
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x88442211ffeeddcc);
+    const rnd = prng.random();
+    for (0..50) |_| {
+        for (&a) |*v| v.* = rnd.int(Limb);
+        mul.squareBasecase(&sq_fast, &a);
+        _ = mul.mulBasecase(&sq_ref, &a, &a);
+        try std.testing.expectEqualSlices(Limb, &sq_ref, &sq_fast);
+    }
+}

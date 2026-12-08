@@ -272,17 +272,58 @@ pub fn invert(allocator: memory.Allocator, rop: *MpzStruct, op1: *const MpzStruc
         rop._mp_size = 0;
         return true;
     }
+    if (op1._mp_size == 0) return false;
 
-    var g: MpzStruct = undefined;
-    init_set.init(&g);
-    defer init_set.clear(allocator, &g);
-    var s: MpzStruct = undefined;
-    init_set.init(&s);
-    defer init_set.clear(allocator, &s);
+    // Reduce op1 into [0, |op2| - 1] only when negative or |op1| >= |op2|.
+    var a_reduced: MpzStruct = undefined;
+    init_set.init(&a_reduced);
+    defer init_set.clear(allocator, &a_reduced);
 
-    try extendedGcd(allocator, &g, &s, null, op1, op2);
-    if (arith.compareU64(&g, 1) != 0) return false;
-    try div.mod(allocator, rop, &s, op2);
+    const mod_limbs = core.limbsConst(op2);
+    const un = mod_limbs.len;
+    const a_limbs: []const Limb = if (op1._mp_size > 0 and arith.compareAbs(op1, op2) < 0)
+        core.limbsConst(op1)
+    else blk: {
+        try div.mod(allocator, &a_reduced, op1, op2);
+        if (a_reduced._mp_size == 0) return false;
+        break :blk core.limbsConst(&a_reduced);
+    };
+    const vn = a_limbs.len;
+    std.debug.assert(un >= vn and vn >= 1);
+
+    // Direct cofactor-of-v extended GCD: computes t with t * a == g (mod |op2|) and |t| < |op2|,
+    // eliminating the back-solve (g - |op2|*s)/a multiplication/divExact and trailing mod.
+    var sc: memory.ScratchBuffer(256) = .init(allocator);
+    defer sc.deinit();
+    const mem = try sc.slice(un + (un + 2) + un + vn);
+    const g_buf = mem[0..un];
+    const t_buf = mem[un .. 2 * un + 2];
+    const u_copy = mem[2 * un + 2 .. 3 * un + 2];
+    const v_copy = mem[3 * un + 2 .. 3 * un + 2 + vn];
+    @memcpy(u_copy, mod_limbs);
+    @memcpy(v_copy, a_limbs);
+
+    var tn: types.Size = 0;
+    const g_len = try limbs_gcd.extendedGcdSecondCofactor(allocator, g_buf.ptr, t_buf.ptr, &tn, u_copy, v_copy);
+    if (g_len != 1 or g_buf[0] != 1) return false;
+
+    if (tn >= 0) {
+        const t_len: usize = @intCast(tn);
+        if (t_len > un or (t_len == un and limbs_shift.compare(t_buf[0..un], u_copy) >= 0)) {
+            _ = mpn_add.sub(t_buf[0..t_len], t_buf[0..t_len], u_copy);
+            var nl = t_len;
+            while (nl > 0 and t_buf[nl - 1] == 0) nl -= 1;
+            try core.setMagnitude(allocator, rop, t_buf[0..nl], false);
+        } else {
+            try core.setMagnitude(allocator, rop, t_buf[0..t_len], false);
+        }
+    } else {
+        const t_len: usize = @intCast(-tn);
+        const dst = try core.ensureAllocation(allocator, rop, un);
+        const br = mpn_add.sub(dst[0..un], u_copy, t_buf[0..t_len]);
+        std.debug.assert(br == 0);
+        core.normalize(rop, un, false);
+    }
     return true;
 }
 
@@ -2574,5 +2615,100 @@ test "binomialU64U64 Pascal identity across small_odd_sieve, (n/3,n/2] split, an
         try binomialU64U64(alloc, &c_b, n - 1, k);
         try arith.add(alloc, &sum, &c_a, &c_b);
         try std.testing.expectEqual(@as(c_int, 0), arith.compare(&c_nk, &sum));
+    }
+}
+
+test "invert boundary, aliasing, negative, non-invertible, and large HGCD cases" {
+    const alloc = std.testing.allocator;
+    var a: MpzStruct = undefined;
+    var m: MpzStruct = undefined;
+    var r: MpzStruct = undefined;
+    var prod: MpzStruct = undefined;
+    init_set.init(&a);
+    init_set.init(&m);
+    init_set.init(&r);
+    init_set.init(&prod);
+    defer init_set.clear(alloc, &a);
+    defer init_set.clear(alloc, &m);
+    defer init_set.clear(alloc, &r);
+    defer init_set.clear(alloc, &prod);
+
+    // Edge cases: m == 0, |m| == 1, a == 0
+    try init_set.setI64(alloc, &m, 0);
+    try init_set.setI64(alloc, &a, -1);
+    try std.testing.expect(try invert(alloc, &r, &a, &m));
+    try std.testing.expectEqual(@as(i64, -1), init_set.getI64(&r));
+    try init_set.setI64(alloc, &a, 2);
+    try std.testing.expect(!(try invert(alloc, &r, &a, &m)));
+    try init_set.setI64(alloc, &m, -1);
+    try std.testing.expect(try invert(alloc, &r, &a, &m));
+    try std.testing.expectEqual(@as(c_int, 0), arith.sign(&r));
+    try init_set.setI64(alloc, &m, 17);
+    try init_set.setI64(alloc, &a, 0);
+    try std.testing.expect(!(try invert(alloc, &r, &a, &m)));
+
+    // Non-invertible (gcd > 1) and negative / > m / aliased cases
+    try init_set.setI64(alloc, &m, 15);
+    try init_set.setI64(alloc, &a, 6);
+    try std.testing.expect(!(try invert(alloc, &r, &a, &m)));
+    try init_set.setI64(alloc, &a, -101);
+    try init_set.setI64(alloc, &m, -17);
+    try std.testing.expect(try invert(alloc, &r, &a, &m));
+    try std.testing.expectEqual(@as(u64, 1), init_set.getU64(&r)); // -101 == 1 (mod 17)
+
+    // Aliased rop == op1 and rop == op2
+    try init_set.setU64(alloc, &a, 1234567);
+    try init_set.setU64(alloc, &m, 1000000007);
+    try std.testing.expect(try invert(alloc, &a, &a, &m));
+    try arith.mulU64(alloc, &prod, &a, 1234567);
+    try div.mod(alloc, &prod, &prod, &m);
+    try std.testing.expectEqual(@as(u64, 1), init_set.getU64(&prod));
+
+    try init_set.setU64(alloc, &a, 1234567);
+    try init_set.setU64(alloc, &m, 1000000007);
+    try std.testing.expect(try invert(alloc, &m, &a, &m));
+    try arith.mulU64(alloc, &prod, &m, 1234567);
+    try init_set.setU64(alloc, &a, 1000000007);
+    try div.mod(alloc, &prod, &prod, &a);
+    try std.testing.expectEqual(@as(u64, 1), init_set.getU64(&prod));
+
+    // Multi-limb (4, 32, and HGCD-tier) positive & negative inputs
+    const thresholds = @import("../limbs/thresholds.zig");
+    const limb_counts = [_]usize{ 4, 32, thresholds.gcd_half_min + 10 };
+    var prng = std.Random.DefaultPrng.init(0x13579bdf2468ace0);
+    const rnd = prng.random();
+    for (limb_counts) |nl| {
+        const mbuf = try alloc.alloc(Limb, nl);
+        defer alloc.free(mbuf);
+        const abuf = try alloc.alloc(Limb, nl);
+        defer alloc.free(abuf);
+        for (mbuf) |*x| x.* = rnd.int(Limb);
+        mbuf[nl - 1] |= (@as(Limb, 1) << 63);
+        mbuf[0] |= 1;
+        try core.setMagnitude(alloc, &m, mbuf, false);
+
+        for (abuf) |*x| x.* = rnd.int(Limb);
+        abuf[nl - 1] >>= 1;
+        abuf[0] |= 1;
+        // Advance a by 2 until coprime with odd m (no slow prime search needed at HGCD sizes)
+        var g_chk: MpzStruct = undefined;
+        init_set.init(&g_chk);
+        defer init_set.clear(alloc, &g_chk);
+        try core.setMagnitude(alloc, &a, abuf, false);
+        while (true) {
+            try gcd(alloc, &g_chk, &a, &m);
+            if (arith.compareAbsU64(&g_chk, 1) == 0) break;
+            try arith.addU64(alloc, &a, &a, 2);
+        }
+        for ([_]bool{ false, true }) |neg_a| {
+            if (neg_a) a._mp_size = -a._mp_size;
+            try std.testing.expect(try invert(alloc, &r, &a, &m));
+            try std.testing.expect(arith.sign(&r) > 0);
+            try std.testing.expect(arith.compare(&r, &m) < 0);
+            try arith.mul(alloc, &prod, &r, &a);
+            try div.mod(alloc, &prod, &prod, &m);
+            try std.testing.expectEqual(@as(u64, 1), init_set.getU64(&prod));
+            if (neg_a) a._mp_size = -a._mp_size;
+        }
     }
 }

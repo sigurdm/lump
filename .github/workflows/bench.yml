@@ -1,4 +1,4 @@
-name: Benchmarks (ARM64)
+name: Benchmarks (ARM64 & Wasm)
 
 on:
   workflow_dispatch:
@@ -199,6 +199,154 @@ jobs:
               return ratios[min(n - 1, int(p * (n - 1)))]
 
           print(f"=== macOS aarch64 ABBA (min of {2 * pairs} runs/binary, {n} benchmarks) ===")
+          print(f"Geomean: {geomean:.4f}x | min={ratios[0]:.2f}x p25={pct(0.25):.2f}x median={pct(0.50):.2f}x p75={pct(0.75):.2f}x p90={pct(0.90):.2f}x max={ratios[-1]:.2f}x | <=1.00x: {faster}/{n}")
+          print(f"\n{'Benchmark':<22} {'Ours (us)':>12} {'Ref (us)':>12} {'Ratio':>10}")
+          print("-" * 60)
+          for name, o, r, rat in rows:
+              print(f"{name:<22} {o:>12.3f} {r:>12.3f} {rat:>9.2f}x")
+
+          print("\n--- Slowest 20 (sorted by ratio) ---")
+          for name, o, r, rat in sorted(rows, key=lambda x: -x[3])[:20]:
+              print(f"{name:<22} {o:>12.3f} {r:>12.3f} {rat:>9.2f}x")
+          PY
+
+  bench-wasm32-wasi:
+    name: Benchmark wasm32-wasi (Wasmtime vs GMP 6.3.0 generic C)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Host CPU & toolchain info
+        run: |
+          uname -a
+          lscpu | grep -E "Architecture|Model name|CPU\(s\)|L1d|L2" || true
+          sudo apt-get update
+          sudo apt-get install -y m4 make curl xz-utils python3
+
+      - name: Cache Zig
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zig-0.17.1
+          key: zig-0.17.1-x86_64-linux
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          if [ ! -x "$HOME/.local/zig-0.17.1/zig" ]; then
+            mkdir -p "$HOME/.local/zig-0.17.1"
+            curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz
+            echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  /tmp/zig.tar.xz" | sha256sum -c -
+            tar -xJf /tmp/zig.tar.xz --strip-components=1 -C "$HOME/.local/zig-0.17.1"
+            rm -f /tmp/zig.tar.xz
+          fi
+          echo "$HOME/.local/zig-0.17.1" >> "$GITHUB_PATH"
+
+      - name: Cache Wasmtime
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/wasmtime-29.0.1
+          key: wasmtime-29.0.1-x86_64-linux
+
+      - name: Install Wasmtime 29.0.1
+        run: |
+          if [ ! -x "$HOME/.local/wasmtime-29.0.1/wasmtime" ]; then
+            mkdir -p "$HOME/.local/wasmtime-29.0.1"
+            curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v29.0.1/wasmtime-v29.0.1-x86_64-linux.tar.xz -o /tmp/wasmtime.tar.xz
+            echo "579ec7086f34ff6bbc53483ae00f660be1570f3ef10af0880a4ba9867067a77c  /tmp/wasmtime.tar.xz" | sha256sum -c -
+            tar -xJf /tmp/wasmtime.tar.xz --strip-components=1 -C "$HOME/.local/wasmtime-29.0.1"
+            rm -f /tmp/wasmtime.tar.xz
+          fi
+          echo "$HOME/.local/wasmtime-29.0.1" >> "$GITHUB_PATH"
+
+      - name: Cache wasm32-wasi GMP 6.3.0
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/gmp-6.3.0-wasm32-wasi
+          key: gmp-6.3.0-wasm32-wasi-zig-0.17.1
+
+      - name: Build black-box GMP 6.3.0 for wasm32-wasi
+        run: |
+          if [ ! -f "$HOME/.local/gmp-6.3.0-wasm32-wasi/lib/libgmp.a" ]; then
+            mkdir -p /tmp/wasm-gmp/bin /tmp/wasm-gmp/src /tmp/wasm-gmp/build
+            printf '#!/bin/sh\nexec zig cc -target wasm32-wasi "$@"\n' > /tmp/wasm-gmp/bin/wasi-cc
+            printf '#!/bin/sh\nexec zig ar "$@"\n' > /tmp/wasm-gmp/bin/wasi-ar
+            printf '#!/bin/sh\nexec zig ranlib "$@"\n' > /tmp/wasm-gmp/bin/wasi-ranlib
+            printf '#!/bin/sh\nexec zig ld.lld "$@"\n' > /tmp/wasm-gmp/bin/wasi-ld
+            chmod +x /tmp/wasm-gmp/bin/wasi-*
+            curl -fsSL https://gmplib.org/download/gmp/gmp-6.3.0.tar.xz -o /tmp/wasm-gmp/gmp-6.3.0.tar.xz || \
+              curl -fsSL https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz -o /tmp/wasm-gmp/gmp-6.3.0.tar.xz
+            echo "a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898  /tmp/wasm-gmp/gmp-6.3.0.tar.xz" | sha256sum -c -
+            tar -xJf /tmp/wasm-gmp/gmp-6.3.0.tar.xz --strip-components=1 -C /tmp/wasm-gmp/src
+            cd /tmp/wasm-gmp/build
+            CC=/tmp/wasm-gmp/bin/wasi-cc \
+            CFLAGS="-O3 -D_WASI_EMULATED_SIGNAL" \
+            AR=/tmp/wasm-gmp/bin/wasi-ar \
+            RANLIB=/tmp/wasm-gmp/bin/wasi-ranlib \
+            LD=/tmp/wasm-gmp/bin/wasi-ld \
+            ../src/configure --host=none-unknown-wasi --disable-assembly --disable-shared --enable-static \
+              --prefix="$HOME/.local/gmp-6.3.0-wasm32-wasi" >/dev/null
+            make -j"$(nproc)" CFLAGS="-O3 -D_WASI_EMULATED_SIGNAL" >/dev/null
+            make install >/dev/null
+            rm -rf /tmp/wasm-gmp
+          fi
+
+      - name: Build ReleaseFast wasm32-wasi benchmark harnesses
+        run: |
+          zig version
+          wasmtime --version
+          zig build -Dtarget=wasm32-wasi -Doptimize=ReleaseFast
+          mkdir -p build/bench
+          zig cc -target wasm32-wasi -O3 -Wall -Wextra -Izig-out/include \
+            bench/bench.c zig-out/lib/libgmp.a -o build/bench/bench_ours.wasm
+          zig cc -target wasm32-wasi -O3 -Wall -Wextra -I"$HOME/.local/gmp-6.3.0-wasm32-wasi/include" \
+            bench/bench.c "$HOME/.local/gmp-6.3.0-wasm32-wasi/lib/libgmp.a" -lwasi-emulated-signal \
+            -o build/bench/bench_ref.wasm
+
+      - name: Run symmetric ABBA benchmarks (wasm32-wasi lump vs GMP 6.3.0)
+        env:
+          PAIRS: ${{ github.event.inputs.pairs || '2' }}
+        run: |
+          python3 - <<'PY'
+          import math, os, subprocess
+
+          pairs = min(2, int(os.environ.get("PAIRS", "2")))
+          def run_wasm(path):
+              out = subprocess.check_output(["wasmtime", path], text=True)
+              res = {}
+              for line in out.splitlines():
+                  parts = line.split()
+                  if len(parts) == 2:
+                      res[parts[0]] = float(parts[1])
+              return res
+
+          ours_runs, ref_runs = {}, {}
+          order = []
+          def rec(target, data):
+              if not order:
+                  order.extend(data.keys())
+              for k, v in data.items():
+                  target.setdefault(k, []).append(v)
+
+          for _ in range(pairs):
+              rec(ours_runs, run_wasm("build/bench/bench_ours.wasm"))
+              rec(ref_runs, run_wasm("build/bench/bench_ref.wasm"))
+              rec(ref_runs, run_wasm("build/bench/bench_ref.wasm"))
+              rec(ours_runs, run_wasm("build/bench/bench_ours.wasm"))
+
+          rows = []
+          for name in order:
+              o = min(ours_runs[name])
+              r = min(ref_runs[name])
+              if o > 0 and r > 0:
+                  rows.append((name, o, r, o / r))
+
+          ratios = sorted(x[3] for x in rows)
+          n = len(ratios)
+          geomean = math.exp(sum(math.log(x) for x in ratios) / n)
+          faster = sum(1 for x in ratios if x <= 1.0)
+          def pct(p):
+              return ratios[min(n - 1, int(p * (n - 1)))]
+
+          print(f"=== wasm32-wasi ABBA (min of {2 * pairs} runs/binary, {n} benchmarks) ===")
           print(f"Geomean: {geomean:.4f}x | min={ratios[0]:.2f}x p25={pct(0.25):.2f}x median={pct(0.50):.2f}x p75={pct(0.75):.2f}x p90={pct(0.90):.2f}x max={ratios[-1]:.2f}x | <=1.00x: {faster}/{n}")
           print(f"\n{'Benchmark':<22} {'Ours (us)':>12} {'Ref (us)':>12} {'Ratio':>10}")
           print("-" * 60)

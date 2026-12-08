@@ -885,8 +885,8 @@ fn rootImpl(allocator: Allocator, root_out: *MpzStruct, rem_out: ?*MpzStruct, op
     // any fractional part in [4, 0xFFFB] proves floor(u^(1/n)) exact and non-power with zero x^n check!
     const guard_bits: usize = if (rem_out == null and target_bits >= 64 and n <= 16) 16 else 0;
     const work_target: usize = target_bits + guard_bits;
-    const b_init: usize = @min(work_target, 44);
-    const margin: usize = @min(b_init / 2, @as(usize, 64 - @clz(n)) + 6);
+    const b_init: usize = @min(work_target, if (n == 3) @as(usize, 50) else 44);
+    const margin: usize = @min(b_init / 2, if (n == 3) @as(usize, 5) else @as(usize, 64 - @clz(n)) + 6);
 
     // Extract top 53 bits of u as m_f64 in [1.0, 2.0)
     const ul = core.limbsConst(&u);
@@ -940,32 +940,47 @@ fn rootImpl(allocator: Allocator, root_out: *MpzStruct, rem_out: ?*MpzStruct, op
             try powU64(allocator, &x_pm1, &x, n - 1);
         }
         const u_div_shift = u_base_shift + (n_usize - 1) * delta;
-        const u_div_ref: *const MpzStruct = if (u_div_shift == u_guard_lshift) &u else if (u_div_shift > u_guard_lshift) blk: {
-            try div.divTruncating2Exp(allocator, &u_trunc, &u, u_div_shift - u_guard_lshift);
-            break :blk &u_trunc;
-        } else blk: {
-            try arith.mul2Exp(allocator, &u_trunc, &u, u_guard_lshift - u_div_shift);
-            break :blk &u_trunc;
-        };
-
-        if (n == 3 and cur_b >= 128) {
+        if (n == 3 and cur_b >= 64) {
             // Residual Newton cube-root step: x_next = (x << delta) + trunc((u_div_ref - (x^3 << delta)) / (3 * x^2)).
-            // Top ~cur_b bits cancel in D = u_div_ref - (x^3 << delta), so |D|/(3*x^2) has only ~delta bits,
-            // letting us drop ~cur_b/64 low limbs of both D and 3*x^2 (truncation error < 2^-64) and halve
-            // the division size while eliminating the final divide-by-3 pass.
+            // Top ~cur_b bits cancel in D = u_div_ref - (x^3 << delta), so |D|/(3*x^2) has only ~delta bits.
+            // Pre-drop redundant low zero limbs of (x^3 << delta) and u_div_ref before shifting/subtracting,
+            // and only scale the kept top limbs of x^2 by 3.
             try arith.mul(allocator, &x_pow, &x_pm1, &x);
-            try arith.mul2Exp(allocator, &x_pow, &x_pow, delta);
-            try arith.sub(allocator, &q, u_div_ref, &x_pow);
+            const x2_len = core.limbsConst(&x_pm1).len;
+            const dq_est_limbs: usize = (delta + 4) / 64 + 1;
+            const pre_drop_max: usize = if (x2_len > dq_est_limbs + 3) x2_len - (dq_est_limbs + 3) else 0;
+            const pre_drop: usize = @min(pre_drop_max, delta / 64);
+            const pre_drop_bits: usize = pre_drop * 64;
+
+            const u_eff_shift = u_div_shift + pre_drop_bits;
+            const u_res_ref: *const MpzStruct = if (u_eff_shift == u_guard_lshift) &u else if (u_eff_shift > u_guard_lshift) blk: {
+                try div.divTruncating2Exp(allocator, &u_trunc, &u, u_eff_shift - u_guard_lshift);
+                break :blk &u_trunc;
+            } else blk: {
+                try arith.mul2Exp(allocator, &u_trunc, &u, u_guard_lshift - u_eff_shift);
+                break :blk &u_trunc;
+            };
+            const rem_delta = delta - pre_drop_bits;
+            if (rem_delta > 0) {
+                try arith.mul2Exp(allocator, &x_pow, &x_pow, rem_delta);
+            }
+            try arith.sub(allocator, &q, u_res_ref, &x_pow);
             try arith.mul2Exp(allocator, &x, &x, delta);
             if (q._mp_size != 0) {
                 const d_neg = core.isNegative(&q);
-                try arith.mulU64(allocator, &x_pm1, &x_pm1, 3);
+                const x2_l = core.limbsConst(&x_pm1);
+                const x2_hi_view = MpzStruct{
+                    ._mp_alloc = @intCast(x2_l.len - pre_drop),
+                    ._mp_size = @intCast(x2_l.len - pre_drop),
+                    ._mp_d = @constCast(x2_l.ptr + pre_drop),
+                };
+                try arith.mulU64(allocator, &x_pow, &x2_hi_view, 3);
                 const q_bl = core.bitLength(&q);
-                const m_bl = core.bitLength(&x_pm1);
+                const m_bl = core.bitLength(&x_pow);
                 if (q_bl >= m_bl) {
                     const dq_limbs: usize = (q_bl - m_bl) / 64 + 1;
                     const ql = core.limbsConst(&q);
-                    const ml = core.limbsConst(&x_pm1);
+                    const ml = core.limbsConst(&x_pow);
                     const keep_m = dq_limbs + 2;
                     const drop: usize = if (ml.len > keep_m) ml.len - keep_m else 0;
                     const d_slice = ql[drop..];
@@ -1011,6 +1026,13 @@ fn rootImpl(allocator: Allocator, root_out: *MpzStruct, rem_out: ?*MpzStruct, op
                 }
             }
         } else {
+            const u_div_ref: *const MpzStruct = if (u_div_shift == u_guard_lshift) &u else if (u_div_shift > u_guard_lshift) blk: {
+                try div.divTruncating2Exp(allocator, &u_trunc, &u, u_div_shift - u_guard_lshift);
+                break :blk &u_trunc;
+            } else blk: {
+                try arith.mul2Exp(allocator, &u_trunc, &u, u_guard_lshift - u_div_shift);
+                break :blk &u_trunc;
+            };
             try div.divTruncating(allocator, &q, u_div_ref, &x_pm1);
             try arith.mul2Exp(allocator, &x, &x, delta);
             try arith.mulU64(allocator, &x_next, &x, n - 1);

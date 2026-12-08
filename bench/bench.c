@@ -18,16 +18,20 @@ static double elapsed_us(struct timespec t0, struct timespec t1) {
     return (double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-3;
 }
 
+#define LIMB_SCALE ((size_t)(64 / GMP_NUMB_BITS))
+#define TOP_BIT_MASK ((mp_limb_t)1 << (GMP_NUMB_BITS - 2))
+
 static void fill_limbs(mp_limb_t *p, size_t n) {
     for (size_t i = 0; i < n; i++) p[i] = (mp_limb_t)next_u64();
     if (n > 0) p[n - 1] |= 1;
 }
 
-/* Fill mpz deterministically from next_u64() so ours and refgmp test identical values. */
+/* Fill mpz deterministically from next_u64() so ours and refgmp test identical values
+   regardless of mp_limb_t width (64-bit vs 32-bit on wasm32). */
 static void fill_mpz_bits(mpz_t z, size_t bits) {
     size_t n = (bits + 63) / 64;
-    mp_limb_t *buf = malloc(n * sizeof(mp_limb_t));
-    fill_limbs(buf, n);
+    uint64_t *buf = malloc(n * sizeof(uint64_t));
+    for (size_t i = 0; i < n; i++) buf[i] = next_u64();
     size_t rem = bits % 64;
     if (rem != 0) {
         buf[n - 1] &= ((1ULL << rem) - 1ULL);
@@ -35,7 +39,7 @@ static void fill_mpz_bits(mpz_t z, size_t bits) {
     } else {
         buf[n - 1] |= (1ULL << 63);
     }
-    mpz_import(z, n, -1, sizeof(mp_limb_t), 0, 0, buf);
+    mpz_import(z, n, -1, sizeof(uint64_t), 0, 0, buf);
     free(buf);
 }
 
@@ -44,6 +48,7 @@ static volatile mp_limb_t sink = 0;
 /* --- 1. Linear-time mpn primitives --- */
 
 static double bench_linear(int kind, size_t n, int iters) {
+    n *= LIMB_SCALE;
     mp_limb_t *a = malloc(n * sizeof(mp_limb_t));
     mp_limb_t *b = malloc(n * sizeof(mp_limb_t));
     mp_limb_t *rp = malloc(n * sizeof(mp_limb_t));
@@ -78,6 +83,7 @@ static double bench_linear(int kind, size_t n, int iters) {
 /* --- 2. Multiplication & squaring (balanced, small ECC, non-pow2, unbalanced, large) --- */
 
 static double bench_mul(size_t n, int iters) {
+    n *= LIMB_SCALE;
     mp_limb_t *a = malloc(n * sizeof(mp_limb_t));
     mp_limb_t *b = malloc(n * sizeof(mp_limb_t));
     mp_limb_t *rp = malloc(2 * n * sizeof(mp_limb_t));
@@ -100,6 +106,8 @@ static double bench_mul(size_t n, int iters) {
 }
 
 static double bench_mul_unbal(size_t n1, size_t n2, int iters) {
+    n1 *= LIMB_SCALE;
+    n2 *= LIMB_SCALE;
     mp_limb_t *a = malloc(n1 * sizeof(mp_limb_t));
     mp_limb_t *b = malloc(n2 * sizeof(mp_limb_t));
     mp_limb_t *rp = malloc((n1 + n2) * sizeof(mp_limb_t));
@@ -122,6 +130,7 @@ static double bench_mul_unbal(size_t n1, size_t n2, int iters) {
 }
 
 static double bench_sqr(size_t n, int iters) {
+    n *= LIMB_SCALE;
     mp_limb_t *a = malloc(n * sizeof(mp_limb_t));
     mp_limb_t *rp = malloc(2 * n * sizeof(mp_limb_t));
     fill_limbs(a, n);
@@ -143,13 +152,15 @@ static double bench_sqr(size_t n, int iters) {
 /* --- 3. Division (balanced 2n/n, unbalanced nn/dn, exact division) --- */
 
 static double bench_div_shape(size_t nn, size_t dn, int iters) {
+    nn *= LIMB_SCALE;
+    dn *= LIMB_SCALE;
     mp_limb_t *u = malloc(nn * sizeof(mp_limb_t));
     mp_limb_t *d = malloc(dn * sizeof(mp_limb_t));
     mp_limb_t *q = malloc((nn - dn + 1) * sizeof(mp_limb_t));
     mp_limb_t *r = malloc(dn * sizeof(mp_limb_t));
     fill_limbs(u, nn);
     fill_limbs(d, dn);
-    d[dn - 1] |= (1ULL << 62);
+    d[dn - 1] |= TOP_BIT_MASK;
     mpn_tdiv_qr(q, r, 0, u, (mp_size_t)nn, d, (mp_size_t)dn);
 
     struct timespec t0, t1;
@@ -194,6 +205,7 @@ static double bench_divexact(size_t dn, int iters) {
 /* --- 4. GCD, GCDEXT, modular inverse, Jacobi --- */
 
 static double bench_gcd(size_t n, int ext, int iters) {
+    n *= LIMB_SCALE;
     mp_limb_t *u0 = malloc(n * sizeof(mp_limb_t));
     mp_limb_t *v0 = malloc(n * sizeof(mp_limb_t));
     mp_limb_t *uw = malloc(n * sizeof(mp_limb_t));
@@ -269,9 +281,10 @@ static double bench_jacobi(size_t bits, int iters) {
 /* --- 5. Radix conversions & formatted I/O --- */
 
 static double bench_str_base(size_t n, int base, int is_set, int iters) {
+    n *= LIMB_SCALE;
     mp_limb_t *x0 = malloc(n * sizeof(mp_limb_t));
     mp_limb_t *xw = malloc((n + 4) * sizeof(mp_limb_t));
-    unsigned char *sbuf = malloc(n * 64 + 64);
+    unsigned char *sbuf = malloc(n * GMP_NUMB_BITS + 64);
     fill_limbs(x0, n);
     memcpy(xw, x0, n * sizeof(mp_limb_t));
     size_t slen = mpn_get_str(sbuf, base, xw, (mp_size_t)n);
@@ -371,6 +384,7 @@ static double bench_powm_mode(size_t bits, int mode, int iters) {
 }
 
 static double bench_sec_mul(size_t n, int iters) {
+    n *= LIMB_SCALE;
     mp_limb_t *a = malloc(n * sizeof(mp_limb_t));
     mp_limb_t *b = malloc(n * sizeof(mp_limb_t));
     mp_limb_t *rp = malloc(2 * n * sizeof(mp_limb_t));
@@ -398,11 +412,12 @@ static double bench_sec_mul(size_t n, int iters) {
 /* --- 7. Roots, primality, and combinatorics --- */
 
 static double bench_sqrt(size_t n, int iters) {
+    n *= LIMB_SCALE;
     mp_limb_t *a = malloc(n * sizeof(mp_limb_t));
     mp_limb_t *s = malloc(((n + 1) / 2 + 1) * sizeof(mp_limb_t));
     mp_limb_t *r = malloc(n * sizeof(mp_limb_t));
     fill_limbs(a, n);
-    a[n - 1] |= (1ULL << 62);
+    a[n - 1] |= TOP_BIT_MASK;
     mpn_sqrtrem(s, r, a, (mp_size_t)n);
 
     struct timespec t0, t1;

@@ -120,13 +120,11 @@ pub inline fn div2By1(u_hi: Limb, u_lo: Limb, d_norm: Limb, inv: Limb) struct { 
     return .{ .q = q1, .r = r };
 }
 
-/// Möller–Granlund (2011, Algorithm 6) normalized 2-limb reciprocal:
-/// Given `d1 >= 2^63` (MSB set) and `d0`, returns `v = floor((B^3 - 1) / (d1*B + d0)) - B`.
-/// Starts from `invertLimb(d1)` and refines downward at most 3 times until
-/// `0 <= B^3 - 1 - (B + v) * (d1*B + d0) < d1*B + d0`.
-pub inline fn invertTwoLimbs(d1: Limb, d0: Limb) Limb {
+/// Möller–Granlund (2011, Algorithm 6) normalized 2-limb reciprocal from precomputed `inv1 = invertLimb(d1)`:
+/// Given `d1 >= 2^63` (MSB set), `d0`, and `inv1`, returns `v = floor((B^3 - 1) / (d1*B + d0)) - B`.
+pub inline fn invertTwoLimbsFromInv1(d1: Limb, d0: Limb, inv1: Limb) Limb {
     std.debug.assert((d1 >> 63) == 1);
-    var v: Limb = invertLimb(d1);
+    var v: Limb = inv1;
     const p: Limb = ~(v *% d1); // p = (B^2 - 1) - (B + v) * d1 in [0, d1)
     const t1: DoubleLimb = @as(DoubleLimb, v) * d0;
     // Exact remainder R = B^3 - 1 - (B + v)*(d1*B + d0) = r_hi * B + r_lo, with 0 <= r_lo < B.
@@ -139,6 +137,12 @@ pub inline fn invertTwoLimbs(d1: Limb, d0: Limb) Limb {
         r_hi += @as(i128, d1) + s[1];
     }
     return v;
+}
+
+/// Möller–Granlund (2011, Algorithm 6) normalized 2-limb reciprocal:
+/// Given `d1 >= 2^63` (MSB set) and `d0`, returns `v = floor((B^3 - 1) / (d1*B + d0)) - B`.
+pub inline fn invertTwoLimbs(d1: Limb, d0: Limb) Limb {
+    return invertTwoLimbsFromInv1(d1, d0, invertLimb(d1));
 }
 
 /// Möller–Granlund (2011, Algorithm 5) exact 3-by-2 division using precomputed 2-limb reciprocal.
@@ -383,6 +387,11 @@ pub fn divQuotientNormalizedApprox(qp: []Limb, u: []Limb, d: []const Limb) void 
         const uj2 = u[hi];
         const uj1 = u[hi - 1];
         const uj0 = u[hi - 2];
+
+        if (uj2 == 0 and uj1 < d1) {
+            qp[j] = 0;
+            continue;
+        }
 
         var qhat: Limb = undefined;
         if (uj2 == d1 and uj1 >= d0) {

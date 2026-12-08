@@ -35,6 +35,182 @@ fn normalizeLen(s: []const Limb) usize {
     return len;
 }
 
+/// Fast exact integer square root + remainder for a normalized `u128` (`a >= 2^126`,
+/// so `floor(sqrt(a)) in [2^63, 2^64 - 1]`). Uses hardware `f64` `@sqrt` (53 bits) +
+/// one `f64` residual Newton step (>90 bits) + exact `u128` check, ~5x faster than
+/// bit-by-bit `std.math.sqrt(u128)`.
+inline fn sqrtU128Norm(a: DoubleLimb) struct { s: Limb, rem: DoubleLimb } {
+    const a_hi: Limb = @truncate(a >> 64);
+    std.debug.assert(a_hi >= (@as(Limb, 1) << 62));
+
+    const s_f64: f64 = @sqrt(@as(f64, @floatFromInt(a_hi))) * 0x1.0p+32;
+    const s0: Limb = if (s_f64 >= 0x1.0p+64) std.math.maxInt(Limb) else @intFromFloat(s_f64);
+
+    const sq0: DoubleLimb = @as(DoubleLimb, s0) * s0;
+    const r_neg = sq0 > a;
+    const r_abs: DoubleLimb = if (r_neg) (sq0 - a) else (a - sq0);
+    const r_shift: Limb = @intCast(r_abs >> 32);
+    const delta: Limb = @intFromFloat(@as(f64, @floatFromInt(r_shift)) / @as(f64, @floatFromInt(s0 >> 31)));
+    var s: Limb = if (r_neg) (s0 -| delta) else (s0 +| delta);
+
+    var sq: DoubleLimb = @as(DoubleLimb, s) * s;
+    while (sq > a) {
+        s -= 1;
+        sq -= (@as(DoubleLimb, s) << 1) + 1;
+    }
+    var rem: DoubleLimb = a - sq;
+    while (rem >= (@as(DoubleLimb, s) << 1) + 1) {
+        rem -= (@as(DoubleLimb, s) << 1) + 1;
+        s += 1;
+    }
+    return .{ .s = s, .rem = rem };
+}
+
+/// Register-resident `k == 2` normalized Karatsuba sqrtrem returning `rp_hi` plus optional
+/// precomputed `inv1 = invertLimb(s[1])` when `s[1]` was unchanged (reused by `k == 3`).
+fn sqrtremNorm2(s: *[2]Limb, r: *[2]Limb, a: *const [4]Limb) struct { rp_hi: Limb, inv1: ?Limb } {
+    const a_hi: DoubleLimb = (@as(DoubleLimb, a[3]) << 64) | a[2];
+    const sr = sqrtU128Norm(a_hi);
+    const s1_init: Limb = sr.s;
+    var s1: Limb = s1_init;
+    const rp128: DoubleLimb = sr.rem;
+    const rp0: Limb = @truncate(rp128);
+    const rp_hi: Limb = @truncate(rp128 >> 64);
+
+    // Divide D = rp128 * B + a[1] by 2 * s1 via D_half / s1.
+    const d_hi: Limb = (rp_hi << 63) | (rp0 >> 1);
+    const d_lo: Limb = (rp0 << 63) | (a[1] >> 1);
+    const a1_lsb: Limb = a[1] & 1;
+
+    var q: Limb = undefined;
+    var rem_u0: Limb = undefined;
+    var rem_u1: Limb = undefined;
+    var cached_inv1: ?Limb = null;
+    if (d_hi < s1) {
+        const inv = div.invertLimb(s1);
+        cached_inv1 = inv;
+        const qr = div.div2By1(d_hi, d_lo, s1, inv);
+        q = qr.q;
+        rem_u0 = (qr.r << 1) | a1_lsb;
+        rem_u1 = qr.r >> 63;
+    } else {
+        // d_hi == s1 implies rp128 == 2*s1: clamp q = B - 1, u = 2*s1 + a[1].
+        @branchHint(.unlikely);
+        q = std.math.maxInt(Limb);
+        const u_wide: DoubleLimb = (@as(DoubleLimb, s1) << 1) + a[1];
+        rem_u0 = @truncate(u_wide);
+        rem_u1 = @truncate(u_wide >> 64);
+    }
+
+    // R_cand = (rem_u1, rem_u0, a[0]) - q^2
+    const q_sq: DoubleLimb = @as(DoubleLimb, q) * q;
+    const q_sq0: Limb = @truncate(q_sq);
+    const q_sq1: Limb = @truncate(q_sq >> 64);
+
+    const sub0 = @subWithOverflow(a[0], q_sq0);
+    var r0: Limb = sub0[0];
+    const sub1a = @subWithOverflow(rem_u0, q_sq1);
+    const sub1b = @subWithOverflow(sub1a[0], @as(Limb, sub0[1]));
+    var r1: Limb = sub1b[0];
+    const b1: Limb = @as(Limb, sub1a[1]) + @as(Limb, sub1b[1]);
+    const sub2 = @subWithOverflow(rem_u1, b1);
+    var r2: Limb = sub2[0];
+    var r_neg: bool = (sub2[1] != 0);
+
+    while (r_neg) {
+        @branchHint(.unlikely);
+        const dec0 = @subWithOverflow(q, 1);
+        q = dec0[0];
+        s1 -= dec0[1];
+        const two_s0: Limb = (q << 1) | 1;
+        const two_s1: Limb = (s1 << 1) | (q >> 63);
+        const two_s2: Limb = s1 >> 63;
+        const add0 = @addWithOverflow(r0, two_s0);
+        r0 = add0[0];
+        const add1a = @addWithOverflow(r1, two_s1);
+        const add1b = @addWithOverflow(add1a[0], @as(Limb, add0[1]));
+        r1 = add1b[0];
+        const c1: Limb = @as(Limb, add1a[1]) + @as(Limb, add1b[1]);
+        const add2a = @addWithOverflow(r2, two_s2);
+        const add2b = @addWithOverflow(add2a[0], c1);
+        r2 = add2b[0];
+        if ((add2a[1] | add2b[1]) != 0) r_neg = false;
+    }
+
+    std.debug.assert(r2 <= 1);
+    s[0] = q;
+    s[1] = s1;
+    r[0] = r0;
+    r[1] = r1;
+    return .{ .rp_hi = r2, .inv1 = if (s1 == s1_init) cached_inv1 else null };
+}
+
+/// Register-resident `k == 3` normalized Karatsuba sqrtrem returning `rp_hi` plus optional
+/// precomputed `inv2 = invertTwoLimbs(s[2], s[1])` when `(s[2], s[1])` is unchanged (reused by `k == 5`).
+fn sqrtremNorm3(s: *[3]Limb, r: *[3]Limb, a: *const [6]Limb) struct { rp_hi: Limb, inv2: ?Limb } {
+    var r_prime: [2]Limb = undefined;
+    const res2 = sqrtremNorm2(s[1..3], &r_prime, a[2..6]);
+    const rp_hi = res2.rp_hi;
+    const s2 = s[2];
+    const s1 = s[1];
+
+    // D_half = (rp_hi * B^3 + r_prime[1]*B^2 + r_prime[0]*B + a[1]) >> 1 fits in 3 limbs (d2, d1, d0).
+    const d2: Limb = (rp_hi << 63) | (r_prime[1] >> 1);
+    const d1: Limb = (r_prime[1] << 63) | (r_prime[0] >> 1);
+    const d0: Limb = (r_prime[0] << 63) | (a[1] >> 1);
+    const a1_lsb: Limb = a[1] & 1;
+
+    var q: Limb = undefined;
+    var rem_u0: Limb = undefined;
+    var rem_u1: Limb = undefined;
+    var rem_u2: Limb = undefined;
+    var cached_inv2: ?Limb = null;
+    if (d2 < s2 or (d2 == s2 and d1 < s1)) {
+        const inv2 = if (res2.inv1) |inv1| div.invertTwoLimbsFromInv1(s2, s1, inv1) else div.invertTwoLimbs(s2, s1);
+        cached_inv2 = inv2;
+        const qr = div.div3By2(d2, d1, d0, s2, s1, inv2);
+        q = qr.q;
+        rem_u0 = (qr.r0 << 1) | a1_lsb;
+        rem_u1 = (qr.r1 << 1) | (qr.r0 >> 63);
+        rem_u2 = qr.r1 >> 63;
+    } else {
+        // (d2, d1) == (s2, s1) implies r' == 2*s': clamp q = B - 1, u = 2*s' + a[1].
+        @branchHint(.unlikely);
+        q = std.math.maxInt(Limb);
+        const t0: DoubleLimb = (@as(DoubleLimb, s1) << 1) + a[1];
+        rem_u0 = @truncate(t0);
+        const t1: DoubleLimb = (@as(DoubleLimb, s2) << 1) + (t0 >> 64);
+        rem_u1 = @truncate(t1);
+        rem_u2 = @truncate(t1 >> 64);
+    }
+
+    const q_sq: DoubleLimb = @as(DoubleLimb, q) * q;
+    const r_init: u256 = @bitCast([4]Limb{ a[0], rem_u0, rem_u1, rem_u2 });
+    const sub_res = @subWithOverflow(r_init, @as(u256, q_sq));
+    var r_val: u256 = sub_res[0];
+    var r_neg: bool = (sub_res[1] != 0);
+    var s_val: u192 = @bitCast([3]Limb{ q, s1, s2 });
+
+    while (r_neg) {
+        @branchHint(.unlikely);
+        s_val -= 1;
+        const add_res = @addWithOverflow(r_val, (@as(u256, s_val) << 1) | 1);
+        r_val = add_res[0];
+        if (add_res[1] != 0) r_neg = false;
+    }
+
+    const s_arr: [3]Limb = @bitCast(s_val);
+    const r_arr: [4]Limb = @bitCast(r_val);
+    std.debug.assert(r_arr[3] <= 1);
+    s[0] = s_arr[0];
+    s[1] = s_arr[1];
+    s[2] = s_arr[2];
+    r[0] = r_arr[0];
+    r[1] = r_arr[1];
+    r[2] = r_arr[2];
+    return .{ .rp_hi = r_arr[3], .inv2 = if (s_arr[2] == s2 and s_arr[1] == s1) cached_inv2 else null };
+}
+
 /// Zimmermann's recursive Karatsuba square root (`SqrtRem`, Brent & Zimmermann Alg. 1.12).
 /// Preconditions: `a.len == 2 * k`, `s.len == k`, `r.len == k`, `k >= 1`, `a[2*k - 1] >= 2^62`.
 /// Writes exact `s = floor(sqrt(a))` (`s[k-1] >= 2^63`) and `r[0..k] + r_hi * B^k = a - s^2`
@@ -51,145 +227,18 @@ fn sqrtremNorm(
 
     if (k == 1) {
         const a128: DoubleLimb = (@as(DoubleLimb, a[1]) << 64) | a[0];
-        const s0: Limb = @intCast(std.math.sqrt(a128));
-        const rem: DoubleLimb = a128 - @as(DoubleLimb, s0) * s0;
-        s[0] = s0;
-        r[0] = @truncate(rem);
-        return @truncate(rem >> 64);
+        const sr = sqrtU128Norm(a128);
+        s[0] = sr.s;
+        r[0] = @truncate(sr.rem);
+        return @truncate(sr.rem >> 64);
     }
 
     if (k == 2) {
-        const a_hi: DoubleLimb = (@as(DoubleLimb, a[3]) << 64) | a[2];
-        var s1: Limb = @intCast(std.math.sqrt(a_hi));
-        const rp128: DoubleLimb = a_hi - @as(DoubleLimb, s1) * s1;
-        const rp0: Limb = @truncate(rp128);
-        const rp_hi: Limb = @truncate(rp128 >> 64);
-
-        // Divide D = rp128 * B + a[1] by 2 * s1 via D_half / s1.
-        const d_hi: Limb = (rp_hi << 63) | (rp0 >> 1);
-        const d_lo: Limb = (rp0 << 63) | (a[1] >> 1);
-        const a1_lsb: Limb = a[1] & 1;
-
-        var q: Limb = undefined;
-        var rem_u0: Limb = undefined;
-        var rem_u1: Limb = undefined;
-        if (d_hi < s1) {
-            const inv = div.invertLimb(s1);
-            const qr = div.div2By1(d_hi, d_lo, s1, inv);
-            q = qr.q;
-            rem_u0 = (qr.r << 1) | a1_lsb;
-            rem_u1 = qr.r >> 63;
-        } else {
-            // d_hi == s1 implies rp128 == 2*s1: clamp q = B - 1, u = 2*s1 + a[1].
-            @branchHint(.unlikely);
-            q = std.math.maxInt(Limb);
-            const u_wide: DoubleLimb = (@as(DoubleLimb, s1) << 1) + a[1];
-            rem_u0 = @truncate(u_wide);
-            rem_u1 = @truncate(u_wide >> 64);
-        }
-
-        // R_cand = (rem_u1, rem_u0, a[0]) - q^2
-        const q_sq: DoubleLimb = @as(DoubleLimb, q) * q;
-        const q_sq0: Limb = @truncate(q_sq);
-        const q_sq1: Limb = @truncate(q_sq >> 64);
-
-        const sub0 = @subWithOverflow(a[0], q_sq0);
-        var r0: Limb = sub0[0];
-        const sub1a = @subWithOverflow(rem_u0, q_sq1);
-        const sub1b = @subWithOverflow(sub1a[0], @as(Limb, sub0[1]));
-        var r1: Limb = sub1b[0];
-        const b1: Limb = @as(Limb, sub1a[1]) + @as(Limb, sub1b[1]);
-        const sub2 = @subWithOverflow(rem_u1, b1);
-        var r2: Limb = sub2[0];
-        var r_neg: bool = (sub2[1] != 0);
-
-        while (r_neg) {
-            @branchHint(.unlikely);
-            const dec0 = @subWithOverflow(q, 1);
-            q = dec0[0];
-            s1 -= dec0[1];
-            const two_s0: Limb = (q << 1) | 1;
-            const two_s1: Limb = (s1 << 1) | (q >> 63);
-            const two_s2: Limb = s1 >> 63;
-            const add0 = @addWithOverflow(r0, two_s0);
-            r0 = add0[0];
-            const add1a = @addWithOverflow(r1, two_s1);
-            const add1b = @addWithOverflow(add1a[0], @as(Limb, add0[1]));
-            r1 = add1b[0];
-            const c1: Limb = @as(Limb, add1a[1]) + @as(Limb, add1b[1]);
-            const add2a = @addWithOverflow(r2, two_s2);
-            const add2b = @addWithOverflow(add2a[0], c1);
-            r2 = add2b[0];
-            if ((add2a[1] | add2b[1]) != 0) r_neg = false;
-        }
-
-        std.debug.assert(r2 <= 1);
-        s[0] = q;
-        s[1] = s1;
-        r[0] = r0;
-        r[1] = r1;
-        return r2;
+        return sqrtremNorm2(s[0..2], r[0..2], a[0..4]).rp_hi;
     }
 
     if (k == 3) {
-        var r_prime: [2]Limb = undefined;
-        const rp_hi = try sqrtremNorm(allocator, s[1..3], &r_prime, a[2..6]);
-        const s2 = s[2];
-        const s1 = s[1];
-
-        // D_half = (rp_hi * B^3 + r_prime[1]*B^2 + r_prime[0]*B + a[1]) >> 1 fits in 3 limbs (d2, d1, d0).
-        const d2: Limb = (rp_hi << 63) | (r_prime[1] >> 1);
-        const d1: Limb = (r_prime[1] << 63) | (r_prime[0] >> 1);
-        const d0: Limb = (r_prime[0] << 63) | (a[1] >> 1);
-        const a1_lsb: Limb = a[1] & 1;
-
-        var q: Limb = undefined;
-        var rem_u0: Limb = undefined;
-        var rem_u1: Limb = undefined;
-        var rem_u2: Limb = undefined;
-        if (d2 < s2 or (d2 == s2 and d1 < s1)) {
-            const inv2 = div.invertTwoLimbs(s2, s1);
-            const qr = div.div3By2(d2, d1, d0, s2, s1, inv2);
-            q = qr.q;
-            rem_u0 = (qr.r0 << 1) | a1_lsb;
-            rem_u1 = (qr.r1 << 1) | (qr.r0 >> 63);
-            rem_u2 = qr.r1 >> 63;
-        } else {
-            // (d2, d1) == (s2, s1) implies r' == 2*s': clamp q = B - 1, u = 2*s' + a[1].
-            @branchHint(.unlikely);
-            q = std.math.maxInt(Limb);
-            const t0: DoubleLimb = (@as(DoubleLimb, s1) << 1) + a[1];
-            rem_u0 = @truncate(t0);
-            const t1: DoubleLimb = (@as(DoubleLimb, s2) << 1) + (t0 >> 64);
-            rem_u1 = @truncate(t1);
-            rem_u2 = @truncate(t1 >> 64);
-        }
-
-        const q_sq: DoubleLimb = @as(DoubleLimb, q) * q;
-        const r_init: u256 = @bitCast([4]Limb{ a[0], rem_u0, rem_u1, rem_u2 });
-        const sub_res = @subWithOverflow(r_init, @as(u256, q_sq));
-        var r_val: u256 = sub_res[0];
-        var r_neg: bool = (sub_res[1] != 0);
-        var s_val: u192 = @bitCast([3]Limb{ q, s1, s2 });
-
-        while (r_neg) {
-            @branchHint(.unlikely);
-            s_val -= 1;
-            const add_res = @addWithOverflow(r_val, (@as(u256, s_val) << 1) | 1);
-            r_val = add_res[0];
-            if (add_res[1] != 0) r_neg = false;
-        }
-
-        const s_arr: [3]Limb = @bitCast(s_val);
-        const r_arr: [4]Limb = @bitCast(r_val);
-        std.debug.assert(r_arr[3] <= 1);
-        s[0] = s_arr[0];
-        s[1] = s_arr[1];
-        s[2] = s_arr[2];
-        r[0] = r_arr[0];
-        r[1] = r_arr[1];
-        r[2] = r_arr[2];
-        return r_arr[3];
+        return sqrtremNorm3(s[0..3], r[0..3], a[0..6]).rp_hi;
     }
 
     const l: usize = k / 2;
@@ -428,13 +477,80 @@ pub fn sqrtApproxNormalized(
 
     if (k == 1) {
         const a128: DoubleLimb = (@as(DoubleLimb, a[1]) << 64) | a[0];
-        s[0] = @intCast(std.math.sqrt(a128));
+        s[0] = sqrtU128Norm(a128).s;
         return;
     }
     if (k == 2) {
         var r_tmp: [2]Limb = undefined;
-        _ = try sqrtremNorm(allocator, s, &r_tmp, a);
+        _ = sqrtremNorm2(s[0..2], &r_tmp, a[0..4]);
         return;
+    }
+    if (k == 5) {
+        // Dedicated register-resident 5-limb (256-bit mpf_sqrt) path:
+        // calls sqrtremNorm3 once and reuses its cached inv2 for both top-level div3By2 steps!
+        var r_prime: [3]Limb = undefined;
+        const res3 = sqrtremNorm3(s[2..5], &r_prime, a[4..10]);
+        const sp2 = s[4];
+        const sp1 = s[3];
+        const sp0 = s[2];
+
+        // D_half = (rp_hi * B^5 + r_prime[2..0]*B^2 + a[3..2]) >> 1 fits in 5 limbs du4..du0.
+        const du4: Limb = (res3.rp_hi << 63) | (r_prime[2] >> 1);
+        var du3: Limb = (r_prime[2] << 63) | (r_prime[1] >> 1);
+        var du2: Limb = (r_prime[1] << 63) | (r_prime[0] >> 1);
+        var du1: Limb = (r_prime[0] << 63) | (a[3] >> 1);
+        const du0: Limb = (a[3] << 63) | (a[2] >> 1);
+
+        if (du4 < sp2) {
+            const inv2 = res3.inv2 orelse div.invertTwoLimbs(sp2, sp1);
+
+            // Quotient limb j = 1: divide (du4, du3, du2, du1) by (sp2, sp1, sp0)
+            const qr1 = div.div3By2(du4, du3, du2, sp2, sp1, inv2);
+            var q1: Limb = qr1.q;
+            const p1: DoubleLimb = @as(DoubleLimb, q1) * sp0;
+            const sub1_lo = @subWithOverflow(du1, @as(Limb, @truncate(p1)));
+            du1 = sub1_lo[0];
+            const br1: Limb = @as(Limb, @truncate(p1 >> 64)) + sub1_lo[1];
+            const sub1_m = @subWithOverflow(qr1.r0, br1);
+            du2 = sub1_m[0];
+            const sub1_hi = @subWithOverflow(qr1.r1, @as(Limb, sub1_m[1]));
+            du3 = sub1_hi[0];
+            if (sub1_hi[1] != 0) {
+                @branchHint(.unlikely);
+                q1 -= 1;
+                const fix: u192 = @as(u192, @bitCast([3]Limb{ du1, du2, du3 })) +% @as(u192, @bitCast([3]Limb{ sp0, sp1, sp2 }));
+                const fa: [3]Limb = @bitCast(fix);
+                du1 = fa[0];
+                du2 = fa[1];
+                du3 = fa[2];
+            }
+            s[1] = q1;
+
+            // Quotient limb j = 0: divide (du3, du2, du1, du0) by (sp2, sp1, sp0)
+            var q0: Limb = undefined;
+            if (du3 == sp2 and du2 >= sp1) {
+                @branchHint(.unlikely);
+                q0 = std.math.maxInt(Limb);
+                // Check if (du3, du2, du1, du0) < q0 * (sp2, sp1, sp0)
+                const sp_full: u192 = @bitCast([3]Limb{ sp0, sp1, sp2 });
+                const u_full: u256 = @bitCast([4]Limb{ du0, du1, du2, du3 });
+                if (u_full < @as(u256, sp_full) * q0) q0 -= 1;
+            } else {
+                const qr0 = div.div3By2(du3, du2, du1, sp2, sp1, inv2);
+                q0 = qr0.q;
+                const p0: DoubleLimb = @as(DoubleLimb, q0) * sp0;
+                const sub0_lo = @subWithOverflow(du0, @as(Limb, @truncate(p0)));
+                const br0: Limb = @as(Limb, @truncate(p0 >> 64)) + sub0_lo[1];
+                const sub0_m = @subWithOverflow(qr0.r0, br0);
+                const sub0_hi = @subWithOverflow(qr0.r1, @as(Limb, sub0_m[1]));
+                if (sub0_hi[1] != 0) {
+                    @branchHint(.unlikely);
+                    q0 -= 1;
+                }
+            }
+            s[0] = q0;
+            return;
+        }
     }
 
     const l: usize = k / 2;
@@ -730,5 +846,77 @@ test "sqrtApproxNormalized matches exact sqrtrem within 0..+2 across all dispatc
             try std.testing.expect(diff_buf[0] <= 2);
             for (diff_buf[1..]) |d| try std.testing.expectEqual(@as(Limb, 0), d);
         }
+    }
+}
+
+test "sqrtU128Norm and k==5 sqrtApproxNormalized exactness across boundaries" {
+    const alloc = std.testing.allocator;
+    const max64 = std.math.maxInt(Limb);
+    const max128 = std.math.maxInt(DoubleLimb);
+    const min_norm: DoubleLimb = @as(DoubleLimb, 1) << 126;
+
+    const edge_vals = [_]DoubleLimb{
+        min_norm,
+        min_norm + 1,
+        max128,
+        max128 - 1,
+        @as(DoubleLimb, max64) * max64 - 1,
+        @as(DoubleLimb, max64) * max64,
+        @as(DoubleLimb, max64) * max64 + 1,
+        (@as(DoubleLimb, 1) << 127) - 1,
+        (@as(DoubleLimb, 1) << 127),
+        (@as(DoubleLimb, 1) << 127) + 1,
+    };
+    for (edge_vals) |a| {
+        const res = sqrtU128Norm(a);
+        const s2: DoubleLimb = @as(DoubleLimb, res.s) * res.s;
+        try std.testing.expect(s2 <= a);
+        try std.testing.expectEqual(a - s2, res.rem);
+        try std.testing.expect(res.rem <= (@as(DoubleLimb, res.s) << 1));
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x5a7f12349876bcde);
+    const rnd = prng.random();
+    for (0..500) |_| {
+        const a = rnd.int(DoubleLimb) | min_norm;
+        const res = sqrtU128Norm(a);
+        const s2: DoubleLimb = @as(DoubleLimb, res.s) * res.s;
+        try std.testing.expect(s2 <= a);
+        try std.testing.expectEqual(a - s2, res.rem);
+        try std.testing.expect(res.rem <= (@as(DoubleLimb, res.s) << 1));
+    }
+
+    // Exercise k == 5 register-resident sqrtApproxNormalized including edge and random inputs
+    var a10: [10]Limb = undefined;
+    var s_ex: [5]Limb = undefined;
+    var r_ex: [5]Limb = undefined;
+    var s_ap: [5]Limb = undefined;
+    var diff: [5]Limb = undefined;
+    for (0..100) |iter| {
+        if (iter == 0) {
+            @memset(&a10, 0);
+            a10[9] = @as(Limb, 1) << 62;
+        } else if (iter == 1) {
+            @memset(&a10, max64);
+            a10[0] = 0;
+        } else if (iter == 2) {
+            @memset(&a10, 0);
+            a10[9] = max64;
+            a10[8] = max64;
+            a10[7] = max64;
+        } else {
+            for (&a10) |*v| v.* = rnd.int(Limb);
+            a10[9] |= @as(Limb, 1) << 62;
+        }
+        _ = try sqrtremNorm(alloc, &s_ex, &r_ex, &a10);
+        try sqrtApproxNormalized(alloc, &s_ap, &a10);
+        const cmp = shift_bit.compare(&s_ap, &s_ex);
+        if (cmp >= 0) {
+            try std.testing.expectEqual(@as(Limb, 0), add_sub.subEqual(&diff, &s_ap, &s_ex));
+        } else {
+            try std.testing.expectEqual(@as(Limb, 0), add_sub.subEqual(&diff, &s_ex, &s_ap));
+        }
+        try std.testing.expect(diff[0] <= 2);
+        for (diff[1..]) |d| try std.testing.expectEqual(@as(Limb, 0), d);
     }
 }

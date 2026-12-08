@@ -24,6 +24,10 @@ comptime {
 pub const Limb = u64;
 pub const DoubleLimb = u128;
 
+// Align hot MPN inner-loop kernels to a 64-byte cache line on x86-64/AArch64 so code-size
+// changes elsewhere cannot randomly shift hot loops across 32/64-byte fetch/DSB boundaries.
+const kernel_align: usize = if (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64) 64 else 1;
+
 // Returns true iff `rp[0..n]` and `s1[0..n]` do not overlap (`@sizeOf(Limb) == 8 = 2^3`).
 inline fn isDisjoint(rp: [*]const Limb, s1: [*]const Limb, n: usize) bool {
     const rp_addr = @intFromPtr(rp);
@@ -35,36 +39,68 @@ inline fn isDisjoint(rp: [*]const Limb, s1: [*]const Limb, n: usize) bool {
 /// Multi-limb addition: `rp[0..n] = s1[0..n] + s2[0..n]`, returning carry-out (0 or 1).
 /// Safe when `rp == s1`, `rp == s2`, `s1 == s2`, or `rp <= s1` / `rp <= s2` (because all
 /// 7 limbs of each chunk are loaded before writing); unsafe for `s1 < rp < s1 + n`.
-pub fn addEqual(rp: [*]Limb, s1: [*]const Limb, s2: [*]const Limb, n: usize) Limb {
+pub fn addEqual(rp: [*]Limb, s1: [*]const Limb, s2: [*]const Limb, n: usize) align(kernel_align) Limb {
     var carry: u1 = 0;
     var i: usize = 0;
-    while (i + 7 <= n) : (i += 7) {
-        // Inject incoming carry into lane 0 via `carry + (B - 1)`: carries into lane 1
-        // iff `carry == 1`. Lanes 1..7 then perform an exact 7-limb addition with carry-out.
-        const a: u512 = @bitCast([8]Limb{
-            carry,
-            s1[i + 0],
-            s1[i + 1],
-            s1[i + 2],
-            s1[i + 3],
-            s1[i + 4],
-            s1[i + 5],
-            s1[i + 6],
-        });
-        const b: u512 = @bitCast([8]Limb{
-            std.math.maxInt(Limb),
-            s2[i + 0],
-            s2[i + 1],
-            s2[i + 2],
-            s2[i + 3],
-            s2[i + 4],
-            s2[i + 5],
-            s2[i + 6],
-        });
-        const sum = @addWithOverflow(a, b);
-        const out: [8]Limb = @bitCast(sum[0]);
-        rp[i..][0..7].* = out[1..8].*;
-        carry = sum[1];
+    if (comptime builtin.cpu.arch == .aarch64) {
+        // 8-limb (64-byte) stride keeps AArch64 16-byte ldp/stp pairs aligned with zero spills.
+        while (i + 8 <= n) : (i += 8) {
+            const a: u576 = @bitCast([9]Limb{
+                carry,
+                s1[i + 0],
+                s1[i + 1],
+                s1[i + 2],
+                s1[i + 3],
+                s1[i + 4],
+                s1[i + 5],
+                s1[i + 6],
+                s1[i + 7],
+            });
+            const b: u576 = @bitCast([9]Limb{
+                std.math.maxInt(Limb),
+                s2[i + 0],
+                s2[i + 1],
+                s2[i + 2],
+                s2[i + 3],
+                s2[i + 4],
+                s2[i + 5],
+                s2[i + 6],
+                s2[i + 7],
+            });
+            const sum = @addWithOverflow(a, b);
+            const out: [9]Limb = @bitCast(sum[0]);
+            rp[i..][0..8].* = out[1..9].*;
+            carry = sum[1];
+        }
+    } else {
+        while (i + 7 <= n) : (i += 7) {
+            // Inject incoming carry into lane 0 via `carry + (B - 1)`: carries into lane 1
+            // iff `carry == 1`. Lanes 1..7 then perform an exact 7-limb addition with carry-out.
+            const a: u512 = @bitCast([8]Limb{
+                carry,
+                s1[i + 0],
+                s1[i + 1],
+                s1[i + 2],
+                s1[i + 3],
+                s1[i + 4],
+                s1[i + 5],
+                s1[i + 6],
+            });
+            const b: u512 = @bitCast([8]Limb{
+                std.math.maxInt(Limb),
+                s2[i + 0],
+                s2[i + 1],
+                s2[i + 2],
+                s2[i + 3],
+                s2[i + 4],
+                s2[i + 5],
+                s2[i + 6],
+            });
+            const sum = @addWithOverflow(a, b);
+            const out: [8]Limb = @bitCast(sum[0]);
+            rp[i..][0..7].* = out[1..8].*;
+            carry = sum[1];
+        }
     }
     while (i < n) : (i += 1) {
         const s1r = @addWithOverflow(s1[i], s2[i]);
@@ -77,35 +113,66 @@ pub fn addEqual(rp: [*]Limb, s1: [*]const Limb, s2: [*]const Limb, n: usize) Lim
 
 /// Multi-limb subtraction: `rp[0..n] = s1[0..n] - s2[0..n]`, returning borrow-out (0 or 1).
 /// Safe when `rp == s1`, `rp == s2`, `s1 == s2`, or `rp <= s1` / `rp <= s2`; unsafe for `s1 < rp < s1 + n`.
-pub fn subEqual(rp: [*]Limb, s1: [*]const Limb, s2: [*]const Limb, n: usize) Limb {
+pub fn subEqual(rp: [*]Limb, s1: [*]const Limb, s2: [*]const Limb, n: usize) align(kernel_align) Limb {
     var borrow: u1 = 0;
     var i: usize = 0;
-    while (i + 7 <= n) : (i += 7) {
-        // Inject incoming borrow via `0 - borrow` in lane 0: borrows from lane 1 iff `borrow == 1`.
-        const a: u512 = @bitCast([8]Limb{
-            0,
-            s1[i + 0],
-            s1[i + 1],
-            s1[i + 2],
-            s1[i + 3],
-            s1[i + 4],
-            s1[i + 5],
-            s1[i + 6],
-        });
-        const b: u512 = @bitCast([8]Limb{
-            borrow,
-            s2[i + 0],
-            s2[i + 1],
-            s2[i + 2],
-            s2[i + 3],
-            s2[i + 4],
-            s2[i + 5],
-            s2[i + 6],
-        });
-        const diff = @subWithOverflow(a, b);
-        const out: [8]Limb = @bitCast(diff[0]);
-        rp[i..][0..7].* = out[1..8].*;
-        borrow = diff[1];
+    if (comptime builtin.cpu.arch == .aarch64) {
+        while (i + 8 <= n) : (i += 8) {
+            const a: u576 = @bitCast([9]Limb{
+                0,
+                s1[i + 0],
+                s1[i + 1],
+                s1[i + 2],
+                s1[i + 3],
+                s1[i + 4],
+                s1[i + 5],
+                s1[i + 6],
+                s1[i + 7],
+            });
+            const b: u576 = @bitCast([9]Limb{
+                borrow,
+                s2[i + 0],
+                s2[i + 1],
+                s2[i + 2],
+                s2[i + 3],
+                s2[i + 4],
+                s2[i + 5],
+                s2[i + 6],
+                s2[i + 7],
+            });
+            const diff = @subWithOverflow(a, b);
+            const out: [9]Limb = @bitCast(diff[0]);
+            rp[i..][0..8].* = out[1..9].*;
+            borrow = diff[1];
+        }
+    } else {
+        while (i + 7 <= n) : (i += 7) {
+            // Inject incoming borrow via `0 - borrow` in lane 0: borrows from lane 1 iff `borrow == 1`.
+            const a: u512 = @bitCast([8]Limb{
+                0,
+                s1[i + 0],
+                s1[i + 1],
+                s1[i + 2],
+                s1[i + 3],
+                s1[i + 4],
+                s1[i + 5],
+                s1[i + 6],
+            });
+            const b: u512 = @bitCast([8]Limb{
+                borrow,
+                s2[i + 0],
+                s2[i + 1],
+                s2[i + 2],
+                s2[i + 3],
+                s2[i + 4],
+                s2[i + 5],
+                s2[i + 6],
+            });
+            const diff = @subWithOverflow(a, b);
+            const out: [8]Limb = @bitCast(diff[0]);
+            rp[i..][0..7].* = out[1..8].*;
+            borrow = diff[1];
+        }
     }
     while (i < n) : (i += 1) {
         const d1 = @subWithOverflow(s1[i], s2[i]);
@@ -140,7 +207,7 @@ inline fn mul1Body(rp: anytype, s1: anytype, n: usize, v: Limb, init_carry: Limb
 }
 
 /// `noalias` fast path for `mul1` when `rp` and `s1` are disjoint.
-pub fn mulLimbDisjoint(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize, v: Limb) Limb {
+pub fn mulLimbDisjoint(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize, v: Limb) align(kernel_align) Limb {
     return mul1Body(rp, s1, n, v, 0);
 }
 
@@ -151,7 +218,7 @@ noinline fn mul1Aliased(rp: [*]Limb, s1: [*]const Limb, n: usize, v: Limb) Limb 
 
 /// Multiply `s1[0..n]` by `v` and store low `n` limbs in `rp[0..n]`, returning carry-out limb.
 /// Safe for disjoint `rp`/`s1`, `rp == s1`, or `rp <= s1` (loads 4 limbs before storing).
-pub fn mulLimb(rp: [*]Limb, s1: [*]const Limb, n: usize, v: Limb) Limb {
+pub fn mulLimb(rp: [*]Limb, s1: [*]const Limb, n: usize, v: Limb) align(kernel_align) Limb {
     if (isDisjoint(rp, s1, n)) {
         return mulLimbDisjoint(rp, s1, n, v);
     } else {
@@ -168,7 +235,7 @@ pub fn mulLimbAddCarry(rp: [*]Limb, s1: [*]const Limb, n: usize, v: Limb, init_c
 
 /// Multiply-accumulate `rp[0..n] += s1[0..n] * v`, returning carry-out limb.
 /// Per the MPN specification, `rp` and `s1` must not overlap.
-pub fn addMulLimb(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize, v: Limb) Limb {
+pub fn addMulLimb(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize, v: Limb) align(kernel_align) Limb {
     var carry: Limb = 0;
     var i: usize = 0;
     while (i + 4 <= n) : (i += 4) {
@@ -197,7 +264,7 @@ pub fn addMulLimb(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize, v: L
 
 /// Multiply-subtract `rp[0..n] -= s1[0..n] * v`, returning borrow-out limb.
 /// Per the MPN specification, `rp` and `s1` must not overlap.
-pub fn subMulLimb(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize, v: Limb) Limb {
+pub fn subMulLimb(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize, v: Limb) align(kernel_align) Limb {
     var borrow: Limb = 0;
     var i: usize = 0;
     while (i + 4 <= n) : (i += 4) {
@@ -229,7 +296,7 @@ pub fn subMulLimb(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize, v: L
 /// 2-limb multiply-accumulate: `rp[0..n] + carry * B^n = rp[0..n] + s1[0..n] * (v0 + v1 * B) + init_c0`.
 /// Processes 4 limbs per iteration in two register-friendly passes over the loaded limbs.
 /// Per the MPN specification, `rp` and `s1` must not overlap.
-pub fn addMulTwoLimbs(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize, v0: Limb, v1: Limb, init_c0: Limb) DoubleLimb {
+pub fn addMulTwoLimbs(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize, v0: Limb, v1: Limb, init_c0: Limb) align(kernel_align) DoubleLimb {
     var c0: Limb = init_c0;
     var c1: Limb = 0;
     var i: usize = 0;
@@ -287,7 +354,7 @@ pub fn addMulTwoLimbs(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize, 
 
 /// 3-limb multiply-accumulate using `u192` carry chains (3 independent `mulx` per limb):
 /// `rp[0..n] + c * B^n = rp[0..n] + s1[0..n] * (v0 + v1*B + v2*B^2)`.
-fn addmul3(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize, v0: Limb, v1: Limb, v2: Limb) [3]Limb {
+fn addmul3(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize, v0: Limb, v1: Limb, v2: Limb) align(kernel_align) [3]Limb {
     var c0: Limb = 0;
     var c1: Limb = 0;
     var c2: Limb = 0;
@@ -353,11 +420,43 @@ noinline fn addmul4(
     return .{ c0, c1, c2, c3 };
 }
 
+/// Register-resident 4x4 limb multiplication returning exact `u512`.
+inline fn mul4Val(a0: Limb, a1: Limb, a2: Limb, a3: Limb, b0: Limb, b1: Limb, b2: Limb, b3: Limb) u512 {
+    const r0: u320 = @as(u320, @as(DoubleLimb, a0) * b0) + (@as(u320, @as(DoubleLimb, a1) * b0) << 64) + (@as(u320, @as(DoubleLimb, a2) * b0) << 128) + (@as(u320, @as(DoubleLimb, a3) * b0) << 192);
+    const r1: u320 = @as(u320, @as(DoubleLimb, a0) * b1) + (@as(u320, @as(DoubleLimb, a1) * b1) << 64) + (@as(u320, @as(DoubleLimb, a2) * b1) << 128) + (@as(u320, @as(DoubleLimb, a3) * b1) << 192);
+    const r2: u320 = @as(u320, @as(DoubleLimb, a0) * b2) + (@as(u320, @as(DoubleLimb, a1) * b2) << 64) + (@as(u320, @as(DoubleLimb, a2) * b2) << 128) + (@as(u320, @as(DoubleLimb, a3) * b2) << 192);
+    const r3: u320 = @as(u320, @as(DoubleLimb, a0) * b3) + (@as(u320, @as(DoubleLimb, a1) * b3) << 64) + (@as(u320, @as(DoubleLimb, a2) * b3) << 128) + (@as(u320, @as(DoubleLimb, a3) * b3) << 192);
+    const lo_sum: u384 = @as(u384, r0) + (@as(u384, r1) << 64);
+    const hi_sum: u384 = @as(u384, r2) + (@as(u384, r3) << 64);
+    return @as(u512, lo_sum) + (@as(u512, hi_sum) << 128);
+}
+
+/// Register-resident 4-limb squaring returning exact `u512`.
+inline fn sqr4Val(a0: Limb, a1: Limb, a2: Limb, a3: Limb) u512 {
+    const p01: DoubleLimb = @as(DoubleLimb, a0) * a1;
+    const p02: DoubleLimb = @as(DoubleLimb, a0) * a2;
+    const p03: DoubleLimb = @as(DoubleLimb, a0) * a3;
+    const p12: DoubleLimb = @as(DoubleLimb, a1) * a2;
+    const p13: DoubleLimb = @as(DoubleLimb, a1) * a3;
+    const p23: DoubleLimb = @as(DoubleLimb, a2) * a3;
+
+    const w01: u256 = @as(u256, p01) + (@as(u256, p02) << 64) + (@as(u256, p03) << 128);
+    const w12: u256 = @as(u256, p12) + (@as(u256, p13) << 64) + (@as(u256, p23) << 128);
+    const off: u384 = @as(u384, w01) + (@as(u384, w12) << 128);
+
+    const d0: DoubleLimb = @as(DoubleLimb, a0) * a0;
+    const d1: DoubleLimb = @as(DoubleLimb, a1) * a1;
+    const d2: DoubleLimb = @as(DoubleLimb, a2) * a2;
+    const d3: DoubleLimb = @as(DoubleLimb, a3) * a3;
+    const diag: u512 = @as(u512, d0) | (@as(u512, d1) << 128) | (@as(u512, d2) << 256) | (@as(u512, d3) << 384);
+    return diag + (@as(u512, off) << 65);
+}
+
 /// Schoolbook basecase multiplication using 4-limb `addmul4` (plus 3/2/1-limb tail) rows:
 /// `rp[0 .. s1n + s2n] = s1[0..s1n] * s2[0..s2n]`, returning the most significant limb.
 /// Requires `s1n >= s2n >= 1` and disjoint `rp`/`s1`/`s2`. Row 0 (`mul1Disjoint`) initializes
 /// `rp[0..s1n+1]`, and each subsequent row extends the initialized region without `@memset`.
-pub fn mulBasecase(noalias rp: [*]Limb, noalias s1: [*]const Limb, s1n: usize, noalias s2: [*]const Limb, s2n: usize) Limb {
+pub fn mulBasecase(noalias rp: [*]Limb, noalias s1: [*]const Limb, s1n: usize, noalias s2: [*]const Limb, s2n: usize) align(kernel_align) Limb {
     std.debug.assert(s1n >= s2n and s2n >= 1);
     if (s1n == s2n and s1n <= 4) {
         if (s1n == 1) {
@@ -395,21 +494,7 @@ pub fn mulBasecase(noalias rp: [*]Limb, noalias s1: [*]const Limb, s1n: usize, n
             return out[5];
         }
         // s1n == 4 (256-bit ECC / basecase leaf): register-resident accumulation with single output store.
-        const a0 = s1[0];
-        const a1 = s1[1];
-        const a2 = s1[2];
-        const a3 = s1[3];
-        const b0 = s2[0];
-        const b1 = s2[1];
-        const b2 = s2[2];
-        const b3 = s2[3];
-        const r0: u320 = @as(u320, @as(DoubleLimb, a0) * b0) + (@as(u320, @as(DoubleLimb, a1) * b0) << 64) + (@as(u320, @as(DoubleLimb, a2) * b0) << 128) + (@as(u320, @as(DoubleLimb, a3) * b0) << 192);
-        const r1: u320 = @as(u320, @as(DoubleLimb, a0) * b1) + (@as(u320, @as(DoubleLimb, a1) * b1) << 64) + (@as(u320, @as(DoubleLimb, a2) * b1) << 128) + (@as(u320, @as(DoubleLimb, a3) * b1) << 192);
-        const r2: u320 = @as(u320, @as(DoubleLimb, a0) * b2) + (@as(u320, @as(DoubleLimb, a1) * b2) << 64) + (@as(u320, @as(DoubleLimb, a2) * b2) << 128) + (@as(u320, @as(DoubleLimb, a3) * b2) << 192);
-        const r3: u320 = @as(u320, @as(DoubleLimb, a0) * b3) + (@as(u320, @as(DoubleLimb, a1) * b3) << 64) + (@as(u320, @as(DoubleLimb, a2) * b3) << 128) + (@as(u320, @as(DoubleLimb, a3) * b3) << 192);
-        const lo_sum: u384 = @as(u384, r0) + (@as(u384, r1) << 64);
-        const hi_sum: u384 = @as(u384, r2) + (@as(u384, r3) << 64);
-        const total: u512 = @as(u512, lo_sum) + (@as(u512, hi_sum) << 128);
+        const total = mul4Val(s1[0], s1[1], s1[2], s1[3], s2[0], s2[1], s2[2], s2[3]);
         const out: [8]Limb = @bitCast(total);
         inline for (0..8) |k| rp[k] = out[k];
         return out[7];
@@ -444,7 +529,7 @@ pub fn mulBasecase(noalias rp: [*]Limb, noalias s1: [*]const Limb, s1n: usize, n
 /// Schoolbook basecase squaring via $(\sum s_i B^i)^2 = \sum s_i^2 B^{2i} + 2\sum_{i<j} s_i s_j B^{i+j}$.
 /// Uses 4-limb `addmul4` + 2-limb `addmul2` off-diagonal rows + a single-pass fused shift+diagonal step;
 /// requires `rp` and `s1` to be disjoint.
-pub fn squareBasecase(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize) void {
+pub fn squareBasecase(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize) align(kernel_align) void {
     if (n == 0) return;
     if (n == 1) {
         const p: DoubleLimb = @as(DoubleLimb, s1[0]) * s1[0];
@@ -486,29 +571,13 @@ pub fn squareBasecase(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize) 
             return;
         }
         // n == 4 (256-bit ECC)
-        const a0 = s1[0];
-        const a1 = s1[1];
-        const a2 = s1[2];
-        const a3 = s1[3];
-        const p01: DoubleLimb = @as(DoubleLimb, a0) * a1;
-        const p02: DoubleLimb = @as(DoubleLimb, a0) * a2;
-        const p03: DoubleLimb = @as(DoubleLimb, a0) * a3;
-        const p12: DoubleLimb = @as(DoubleLimb, a1) * a2;
-        const p13: DoubleLimb = @as(DoubleLimb, a1) * a3;
-        const p23: DoubleLimb = @as(DoubleLimb, a2) * a3;
-
-        const w01: u256 = @as(u256, p01) + (@as(u256, p02) << 64) + (@as(u256, p03) << 128);
-        const w12: u256 = @as(u256, p12) + (@as(u256, p13) << 64) + (@as(u256, p23) << 128);
-        const off: u384 = @as(u384, w01) + (@as(u384, w12) << 128);
-
-        const d0: DoubleLimb = @as(DoubleLimb, a0) * a0;
-        const d1: DoubleLimb = @as(DoubleLimb, a1) * a1;
-        const d2: DoubleLimb = @as(DoubleLimb, a2) * a2;
-        const d3: DoubleLimb = @as(DoubleLimb, a3) * a3;
-        const diag: u512 = @as(u512, d0) | (@as(u512, d1) << 128) | (@as(u512, d2) << 256) | (@as(u512, d3) << 384);
-        const total: u512 = diag + (@as(u512, off) << 65);
+        const total = sqr4Val(s1[0], s1[1], s1[2], s1[3]);
         const out: [8]Limb = @bitCast(total);
         inline for (0..8) |k| rp[k] = out[k];
+        return;
+    }
+    if (n == 8) {
+        squareBasecase8(rp, s1);
         return;
     }
 
@@ -586,7 +655,7 @@ pub fn squareBasecase(noalias rp: [*]Limb, noalias s1: [*]const Limb, n: usize) 
 /// Montgomery 1985; Brent & Zimmermann 2010 §2.4.2).
 /// Computes `res = t * B^(-n) mod m` for odd `m`, `m_inv = -m[0]^(-1) mod 2^64`, and
 /// `t < B^n * m`. Buffers `res`, `t`, and `m` must be disjoint; clobbers `t[0..2*n]`.
-pub fn montgomeryReduce1(noalias res: [*]Limb, noalias t: [*]Limb, noalias m: [*]const Limb, n: usize, m_inv: Limb) void {
+pub fn montgomeryReduce1(noalias res: [*]Limb, noalias t: [*]Limb, noalias m: [*]const Limb, n: usize, m_inv: Limb) align(kernel_align) void {
     // Eliminating 4 limbs at a time via addmul4 quarters memory traffic; the 4-limb carry
     // of weight B^(i+n) parks cleanly in the dead slots t[i..i+4] until the single final addN.
     var i: usize = 0;
@@ -681,4 +750,28 @@ pub fn montgomeryReduce1ConstantTime(noalias res: [*]Limb, noalias t: [*]Limb, n
     for (0..n) |k| {
         res[k] = res[k] ^ ((res[k] ^ t[k]) & mask);
     }
+}
+
+/// Out-of-line register-resident 2x4 block squaring (`n == 8`, 512-bit ECC) placed after
+/// hot kernels so `squareBasecase` keeps a minimal prologue and earlier loop alignments stay intact.
+noinline fn squareBasecase8(noalias rp: [*]Limb, noalias s1: [*]const Limb) void {
+    const lo_arr: [8]Limb = @bitCast(sqr4Val(s1[0], s1[1], s1[2], s1[3]));
+    const hi_arr: [8]Limb = @bitCast(sqr4Val(s1[4], s1[5], s1[6], s1[7]));
+    const cross: u512 = mul4Val(s1[0], s1[1], s1[2], s1[3], s1[4], s1[5], s1[6], s1[7]);
+    const cross_top: Limb = @intCast(cross >> 511);
+    const cross_2: u512 = cross << 1;
+
+    inline for (0..4) |k| rp[k] = lo_arr[k];
+    const mid_base: u512 = @bitCast([8]Limb{
+        lo_arr[4], lo_arr[5], lo_arr[6], lo_arr[7],
+        hi_arr[0], hi_arr[1], hi_arr[2], hi_arr[3],
+    });
+    const mid_sum = @addWithOverflow(mid_base, cross_2);
+    const mid_arr: [8]Limb = @bitCast(mid_sum[0]);
+    inline for (0..8) |k| rp[4 + k] = mid_arr[k];
+
+    const top_carry: Limb = cross_top + mid_sum[1];
+    const hi_top: u256 = @bitCast([4]Limb{ hi_arr[4], hi_arr[5], hi_arr[6], hi_arr[7] });
+    const hi_res: [4]Limb = @bitCast(hi_top + top_carry);
+    inline for (0..4) |k| rp[12 + k] = hi_res[k];
 }
