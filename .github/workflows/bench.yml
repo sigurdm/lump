@@ -49,12 +49,12 @@ jobs:
           zig version
           zig build -Doptimize=ReleaseFast
           mkdir -p build/bench
-          gcc -O3 -Wall -Wextra -Izig-out/include bench/bench.c zig-out/lib/libgmp.a -o build/bench/bench_ours
+          gcc -O3 -Wall -Wextra -Izig-out/include bench/bench.c zig-out/lib/libgmp.a -lm -o build/bench/bench_ours
           REF_GMP_A="$(gcc -print-file-name=libgmp.a)"
           if [ -f "$REF_GMP_A" ]; then
-            gcc -O3 -Wall -Wextra bench/bench.c "$REF_GMP_A" -o build/bench/bench_ref
+            gcc -O3 -Wall -Wextra bench/bench.c "$REF_GMP_A" -lm -o build/bench/bench_ref
           else
-            gcc -O3 -Wall -Wextra bench/bench.c -lgmp -o build/bench/bench_ref
+            gcc -O3 -Wall -Wextra bench/bench.c -lgmp -lm -o build/bench/bench_ref
           fi
 
       - name: Run symmetric ABBA benchmarks (Linux aarch64 vs system GMP)
