@@ -25,7 +25,7 @@ pub const square_toom3_min: usize = 96;
 /// Toom-33 -> Toom-44 multiplication crossover (`multiplication_fast.zig`; Bodrato & Zanoni 2007).
 pub const mul_toom4_min: usize = 384;
 /// Toom-3 -> Toom-4 squaring crossover (`multiplication_fast.zig`; Bodrato & Zanoni 2007).
-pub const square_toom4_min: usize = 384;
+pub const square_toom4_min: usize = 576;
 /// Toom-44 -> 11-point Toom-6h multiplication crossover (`multiplication_fast.zig`; Bodrato 2007).
 pub const mul_toom6_min: usize = 768;
 /// Toom-4 -> 11-point Toom-6h squaring crossover (`multiplication_fast.zig`; Bodrato 2007).

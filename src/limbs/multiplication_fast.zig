@@ -340,6 +340,65 @@ const SignedNum = struct {
     fn divExact15(self: *SignedNum) void {
         self.divExactOdd(15);
     }
+
+    /// In-place `self = self + mult * b` (if `!sub_b`) or `self = self - mult * b` (if `sub_b`).
+    /// Uses a single BMI2-dispatched `addMulLimb`/`subMulLimb` pass whenever sign cannot flip,
+    /// falling back to `tmp_buf` (`tmp_buf.len >= b.len + 1`) otherwise.
+    fn addMulSmallAssign(self: *SignedNum, b: *const SignedNum, mult: Limb, sub_b: bool, tmp_buf: []Limb) void {
+        if (b.len == 0 or mult == 0) {
+            if (self.len == 0) self.neg = false;
+            return;
+        }
+        const bn = if (sub_b) !b.neg else b.neg;
+        if (self.len == 0) {
+            const c = mul.mulLimb(self.buf[0..b.len], b.buf[0..b.len], mult);
+            if (c != 0) {
+                self.buf[b.len] = c;
+                self.len = b.len + 1;
+            } else {
+                self.len = normalizeLen(self.buf[0..b.len]);
+            }
+            self.neg = if (self.len == 0) false else bn;
+            return;
+        }
+        if (self.neg == bn and self.len >= b.len) {
+            const c = mul.addMulLimb(self.buf[0..b.len], b.buf[0..b.len], mult);
+            if (c != 0) {
+                if (self.len > b.len) {
+                    const c2 = add_sub.addLimb(self.buf[b.len..self.len], self.buf[b.len..self.len], c);
+                    if (c2 != 0) {
+                        self.buf[self.len] = c2;
+                        self.len += 1;
+                    }
+                } else {
+                    self.buf[self.len] = c;
+                    self.len += 1;
+                }
+            }
+            return;
+        }
+        if (self.neg != bn and (self.len > b.len + 1 or
+            (self.len == b.len + 1 and self.buf[b.len] >= mult) or
+            (self.len == b.len and @as(u128, self.buf[b.len - 1]) >= @as(u128, mult) * (@as(u128, b.buf[b.len - 1]) + 1))))
+        {
+            const br = mul.subMulLimb(self.buf[0..b.len], b.buf[0..b.len], mult);
+            if (br != 0) {
+                std.debug.assert(self.len > b.len);
+                const br2 = add_sub.subLimb(self.buf[b.len..self.len], self.buf[b.len..self.len], br);
+                std.debug.assert(br2 == 0);
+            }
+            self.len = normalizeLen(self.buf[0..self.len]);
+            if (self.len == 0) self.neg = false;
+            return;
+        }
+        const c = mul.mulLimb(tmp_buf[0..b.len], b.buf[0..b.len], mult);
+        const tlen = if (c != 0) blk: {
+            tmp_buf[b.len] = c;
+            break :blk b.len + 1;
+        } else normalizeLen(tmp_buf[0..b.len]);
+        const tmp_s = SignedNum{ .buf = tmp_buf, .len = tlen, .neg = if (tlen == 0) false else bn };
+        self.addAssign(&tmp_s, false);
+    }
 };
 
 /// Evaluates Toom-3 points in `plen = k + 1` limbs (`|P(.)| < 5*B^k < B^(k+1)`) for
@@ -817,10 +876,8 @@ fn toom4InterpolateAndRecombine(
     t0.addAssign(v0, true);
     t0.addAssign(vinf, true); // s1 = w2 + w4
 
-    vm1 = SignedNum.setSlice(vm1.buf, vinf.sliceConst(), vinf.neg);
-    vm1.shl(6); // 64*vinf
     t1.addAssign(v0, true);
-    t1.addAssign(&vm1, true);
+    t1.addMulSmallAssign(vinf, 64, true, vm1.buf);
     t1.shrExact(2); // s2 = w2 + 4*w4
 
     t1.addAssign(&t0, true);
@@ -829,15 +886,9 @@ fn toom4InterpolateAndRecombine(
 
     // Step 3: Subtract even terms from V(1/2) -> th = 16*w1 + 4*w3 + w5 in vh
     vh.addAssign(vinf, true);
-    vm1 = SignedNum.setSlice(vm1.buf, v0.sliceConst(), v0.neg);
-    vm1.shl(6);
-    vh.addAssign(&vm1, true);
-    vm1 = SignedNum.setSlice(vm1.buf, t0.sliceConst(), t0.neg);
-    vm1.shl(4);
-    vh.addAssign(&vm1, true);
-    vm1 = SignedNum.setSlice(vm1.buf, t1.sliceConst(), t1.neg);
-    vm1.shl(2);
-    vh.addAssign(&vm1, true);
+    vh.addMulSmallAssign(v0, 64, true, vm1.buf);
+    vh.addMulSmallAssign(&t0, 16, true, vm1.buf);
+    vh.addMulSmallAssign(&t1, 4, true, vm1.buf);
     vh.shr1Exact();
 
     // Da = (O2 - O1)/3 in v2; Db = (Th - O1)/3 in vh
@@ -851,9 +902,7 @@ fn toom4InterpolateAndRecombine(
     vh.addAssign(&v1, true);
 
     // w1 = ((Da - O1) + 4*(Db - O1)) / 15 in v2
-    vm1 = SignedNum.setSlice(vm1.buf, vh.sliceConst(), vh.neg);
-    vm1.shl(2);
-    v2.addAssign(&vm1, false);
+    v2.addMulSmallAssign(&vh, 4, false, vm1.buf);
     v2.divExact15();
 
     // w5 = 4*w1 - (Db - O1) in vm2
@@ -1153,9 +1202,7 @@ fn toom6InterpolateAndRecombine(
     var e2 = SignedNum.addSigned(scratch[0], &v[2], &v[3], false);
     e2.shr1Exact();
     e2.addAssign(w0_s, true);
-    var sh_tmp = SignedNum.setSlice(scratch[1], w10_s.sliceConst(), w10_s.neg);
-    sh_tmp.shl(10);
-    e2.addAssign(&sh_tmp, true);
+    e2.addMulSmallAssign(w10_s, 1024, true, scratch[1]);
     e2.shrExact(2);
     var o2 = SignedNum.addSigned(v[3].buf, &v[2], &v[3], true);
     o2.shrExact(2);
@@ -1165,9 +1212,7 @@ fn toom6InterpolateAndRecombine(
     var eh = SignedNum.addSigned(scratch[0], &v[4], &v[5], false);
     eh.shr1Exact();
     eh.addAssign(w10_s, true);
-    sh_tmp = SignedNum.setSlice(scratch[1], w0_s.sliceConst(), w0_s.neg);
-    sh_tmp.shl(10);
-    eh.addAssign(&sh_tmp, true);
+    eh.addMulSmallAssign(w0_s, 1024, true, scratch[1]);
     eh.shrExact(2);
     var oh = SignedNum.addSigned(v[5].buf, &v[4], &v[5], true);
     oh.shrExact(2);
@@ -1177,9 +1222,7 @@ fn toom6InterpolateAndRecombine(
     var e4 = SignedNum.addSigned(scratch[0], &v[6], &v[7], false);
     e4.shr1Exact();
     e4.addAssign(w0_s, true);
-    sh_tmp = SignedNum.setSlice(scratch[1], w10_s.sliceConst(), w10_s.neg);
-    sh_tmp.shl(20);
-    e4.addAssign(&sh_tmp, true);
+    e4.addMulSmallAssign(w10_s, 1 << 20, true, scratch[1]);
     e4.shrExact(4);
     var o4 = SignedNum.addSigned(v[7].buf, &v[6], &v[7], true);
     o4.shrExact(3);
@@ -1221,9 +1264,7 @@ fn toom6InterpolateAndRecombine(
 
     // w4 = a1 - b1 - 4*w6 (store in v[6].buf)
     var w4 = SignedNum.addSigned(v[6].buf, &a1, &b1, true);
-    sh_tmp = SignedNum.setSlice(scratch[1], w6.sliceConst(), w6.neg);
-    sh_tmp.shl(2);
-    w4.addAssign(&sh_tmp, true);
+    w4.addMulSmallAssign(&w6, 4, true, scratch[1]);
 
     // w2 = e1 - w4 - w6 - w8 (store in v[0].buf)
     var w2 = e1;
@@ -1255,31 +1296,22 @@ fn toom6InterpolateAndRecombine(
     // Symmetric sums: s1 = w1 + w9, s3 = w3 + w7, w5
     // sym1 = (o2 + oh - 32*o1) / 9 = 25*s1 + 4*s3
     var sym1 = SignedNum.addSigned(scratch[0], &o2, &oh, false);
-    sh_tmp = SignedNum.setSlice(scratch[1], o1.sliceConst(), o1.neg);
-    sh_tmp.shl(5);
-    sym1.addAssign(&sh_tmp, true);
+    sym1.addMulSmallAssign(&o1, 32, true, scratch[1]);
     sym1.divExactOdd(9);
 
     // sym2 = (o4 + oq - 512*o1) / 225 = 289*s1 + 16*s3
     var sym2 = SignedNum.addSigned(scratch[2], &o4, &oq, false);
-    sh_tmp = SignedNum.setSlice(scratch[1], o1.sliceConst(), o1.neg);
-    sh_tmp.shl(9);
-    sym2.addAssign(&sh_tmp, true);
+    sym2.addMulSmallAssign(&o1, 512, true, scratch[1]);
     sym2.divExactOdd(225);
 
     // s1 = (sym2 - 4*sym1) / 189
-    sh_tmp = SignedNum.setSlice(scratch[1], sym1.sliceConst(), sym1.neg);
-    sh_tmp.shl(2);
-    var s1 = SignedNum.addSigned(scratch[3], &sym2, &sh_tmp, true);
+    var s1 = SignedNum.setSlice(scratch[3], sym2.sliceConst(), sym2.neg);
+    s1.addMulSmallAssign(&sym1, 4, true, scratch[1]);
     s1.divExactOdd(189);
 
-    // s3 = (sym1 - 25*s1) / 4  (25*s1 = 16*s1 + 8*s1 + s1)
-    sh_tmp = SignedNum.setSlice(scratch[1], s1.sliceConst(), s1.neg);
-    sh_tmp.shl(1);
-    sh_tmp.addAssign(&s1, false); // 3*s1
-    sh_tmp.shl(3); // 24*s1
-    sh_tmp.addAssign(&s1, false); // 25*s1
-    var s3 = SignedNum.addSigned(scratch[4], &sym1, &sh_tmp, true);
+    // s3 = (sym1 - 25*s1) / 4
+    var s3 = SignedNum.setSlice(scratch[4], sym1.sliceConst(), sym1.neg);
+    s3.addMulSmallAssign(&s1, 25, true, scratch[1]);
     s3.shrExact(2);
 
     // w5 = o1 - s1 - s3 (in o1 / v[1].buf)
@@ -1297,16 +1329,13 @@ fn toom6InterpolateAndRecombine(
     q4.divExactOdd(255);
 
     // d1 = (q4 - 4*q2) / 189
-    sh_tmp = SignedNum.setSlice(scratch[1], q2.sliceConst(), q2.neg);
-    sh_tmp.shl(2);
-    var d1 = SignedNum.addSigned(scratch[5], &q4, &sh_tmp, true);
+    var d1 = SignedNum.setSlice(scratch[5], q4.sliceConst(), q4.neg);
+    d1.addMulSmallAssign(&q2, 4, true, scratch[1]);
     d1.divExactOdd(189);
 
-    // d3 = (q2 - 17*d1) / 4  (17*d1 = 16*d1 + d1)
-    sh_tmp = SignedNum.setSlice(scratch[1], d1.sliceConst(), d1.neg);
-    sh_tmp.shl(4);
-    sh_tmp.addAssign(&d1, false);
-    var d3 = SignedNum.addSigned(scratch[6], &q2, &sh_tmp, true);
+    // d3 = (q2 - 17*d1) / 4
+    var d3 = SignedNum.setSlice(scratch[6], q2.sliceConst(), q2.neg);
+    d3.addMulSmallAssign(&d1, 17, true, scratch[1]);
     d3.shrExact(2);
 
     // Recover w9, w1, w7, w3 into v[3], v[5], v[7], v[8]
@@ -1441,8 +1470,8 @@ pub fn squareToom6(allocator: memory.Allocator, rp: []Limb, a: []const Limb) mem
     toom6InterpolateAndRecombine(rp, n, k, &w0_s, &w10_s, &v, &isc);
 }
 
-/// Equal-length multiplication threshold ladder (`schoolbook -> Toom-22 -> Toom-33 -> Toom-44 -> Schönhage–Strassen FFT`).
-/// Auto-promotes `a.ptr == b.ptr` to `sqrDispatch`.
+/// Equal-length multiplication threshold ladder (`schoolbook -> Toom-22 -> Toom-33 -> Toom-44 -> Toom-6h -> Schönhage–Strassen FFT`).
+/// Auto-promotes `a.ptr == b.ptr` to `squareDispatch`.
 pub fn mulEqualDispatch(allocator: memory.Allocator, rp: []Limb, a: []const Limb, b: []const Limb) memory.Allocator.Error!void {
     const n = a.len;
     std.debug.assert(b.len == n and rp.len == 2 * n);
@@ -1466,7 +1495,7 @@ pub fn mulEqualDispatch(allocator: memory.Allocator, rp: []Limb, a: []const Limb
     }
 }
 
-/// Squaring threshold ladder (`sqrBasecase -> Toom-2 -> Toom-3 -> Toom-4 -> Toom-6h -> Schönhage–Strassen FFT`).
+/// Squaring threshold ladder (`squareBasecase -> Toom-2 -> Toom-3 -> Toom-4 -> Toom-6h -> Schönhage–Strassen FFT`).
 pub fn squareDispatch(allocator: memory.Allocator, rp: []Limb, a: []const Limb) memory.Allocator.Error!void {
     const n = a.len;
     std.debug.assert(rp.len == 2 * n);
@@ -1879,5 +1908,68 @@ test "toom33 and toom44 zero-operand negative evaluation point produces positive
     var r6: [72]Limb = undefined;
     try mulToom66(std.testing.allocator, &r6, &a6, &b6);
     try std.testing.expectEqualSlices(Limb, &zero72, &r6);
+
     _ = ntt;
+}
+
+test "SignedNum.addMulSmallAssign covers zero, carry, in-place subMul, and sign-flip paths" {
+    const max = std.math.maxInt(Limb);
+    var a_buf: [8]Limb = undefined;
+    var b_buf: [8]Limb = undefined;
+    var bs_buf: [8]Limb = undefined;
+    var tmp_buf: [8]Limb = undefined;
+
+    // 1. b.len == 0 / mult == 0 on zero and non-zero self
+    var a = SignedNum.setSlice(&a_buf, &.{}, false);
+    const z = SignedNum.setSlice(&bs_buf, &.{}, false);
+    a.addMulSmallAssign(&z, 4, false, &tmp_buf);
+    try std.testing.expectEqual(@as(usize, 0), a.len);
+
+    // 2. self.len == 0 with and without carry-out
+    const b1 = SignedNum.setSlice(&b_buf, &.{max}, false);
+    a.addMulSmallAssign(&b1, 4, true, &tmp_buf);
+    try std.testing.expect(a.neg);
+    try std.testing.expectEqualSlices(Limb, &.{ max - 3, 3 }, a.sliceConst());
+
+    a = SignedNum.setSlice(&a_buf, &.{}, false);
+    const b_small = SignedNum.setSlice(&bs_buf, &.{5}, false);
+    a.addMulSmallAssign(&b_small, 3, false, &tmp_buf);
+    try std.testing.expect(!a.neg);
+    try std.testing.expectEqualSlices(Limb, &.{15}, a.sliceConst());
+
+    // 3. Same-sign addMulLimb with carry into self.len == b.len and self.len > b.len (with carry-out)
+    a = SignedNum.setSlice(&a_buf, &.{max}, false);
+    a.addMulSmallAssign(&b1, 2, false, &tmp_buf);
+    try std.testing.expectEqualSlices(Limb, &.{ max - 2, 2 }, a.sliceConst());
+
+    a = SignedNum.setSlice(&a_buf, &.{ max, max }, false);
+    a.addMulSmallAssign(&b1, 2, false, &tmp_buf);
+    try std.testing.expectEqualSlices(Limb, &.{ max - 2, 1, 1 }, a.sliceConst());
+
+    // 4. Opposite-sign in-place subMulLimb: self.len > b.len+1, self.len == b.len+1, self.len == b.len
+    a = SignedNum.setSlice(&a_buf, &.{ 1, 0, 1 }, false);
+    a.addMulSmallAssign(&b1, 2, true, &tmp_buf);
+    try std.testing.expect(!a.neg);
+    try std.testing.expectEqualSlices(Limb, &.{ 3, max - 1 }, a.sliceConst());
+
+    a = SignedNum.setSlice(&a_buf, &.{ 0, 5 }, false);
+    a.addMulSmallAssign(&b1, 4, true, &tmp_buf);
+    try std.testing.expect(!a.neg);
+    try std.testing.expectEqualSlices(Limb, &.{ 4, 1 }, a.sliceConst());
+
+    a = SignedNum.setSlice(&a_buf, &.{100}, false);
+    a.addMulSmallAssign(&b_small, 4, true, &tmp_buf);
+    try std.testing.expect(!a.neg);
+    try std.testing.expectEqualSlices(Limb, &.{80}, a.sliceConst());
+
+    // 5. Fallback path (sign flip) through tmp_buf (with and without carry)
+    a = SignedNum.setSlice(&a_buf, &.{10}, false);
+    a.addMulSmallAssign(&b_small, 4, true, &tmp_buf);
+    try std.testing.expect(a.neg);
+    try std.testing.expectEqualSlices(Limb, &.{10}, a.sliceConst());
+
+    a = SignedNum.setSlice(&a_buf, &.{10}, false);
+    a.addMulSmallAssign(&b1, 4, true, &tmp_buf);
+    try std.testing.expect(a.neg);
+    try std.testing.expectEqualSlices(Limb, &.{ max - 13, 3 }, a.sliceConst());
 }

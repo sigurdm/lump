@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Clean-room Schönhage–Strassen (1971) ring FFT multiplication & squaring over Z/(2^M + 1)Z.
-// Uses radix-2 DIF forward / DIT inverse transforms (no bit-reversal permutations) where every
-// root of unity is an exact power of 2 (pure shifts and add/sub, zero modular multiplications in
-// the transform), single-ring arithmetic (no CRT), and recursive basecase/Toom pointwise products.
+// Uses radix-4/radix-2 DIF forward / DIT inverse transforms (no bit-reversal permutations) with
+// sqrt(2) = 2^(3M/4) - 2^(M/4) of order 4M = 256L (halving ring alignment L while keeping all
+// inner stages and even exponents pure power-of-2 shifts), single-ring arithmetic (no CRT),
+// and recursive basecase/Toom pointwise products.
 const std = @import("std");
 const types = @import("../types.zig");
 const memory = @import("../memory.zig");
@@ -94,7 +95,9 @@ fn fermatMul2ExpDisjoint(
     assertCanonical(a, L);
     std.debug.assert(dst.ptr != a.ptr);
     const M = 64 * L;
-    var s = shift_bits_in % (2 * M);
+    const two_M = 2 * M;
+    var s = shift_bits_in;
+    while (s >= two_M) s -= two_M;
     var neg = false;
     if (s >= M) {
         s -= M;
@@ -122,12 +125,47 @@ fn fermatMul2ExpDisjoint(
     }
 
     const lo_n = L - limb_s;
-    var c_hi: Limb = 0;
     if (bit_s == 0) {
-        // Pure limb rotation (no bit shifts): pos in dst[limb_s..L], wrap in dst[0..limb_s]
-        @memcpy(dst[limb_s..L], a[0..lo_n]);
-        @memcpy(dst[0..limb_s], a[lo_n..L]);
-    } else if (limb_s == 0) {
+        // Pure limb rotation fused with sign-wrap in a single read/write pass over `a` -> `dst`.
+        if (!neg) {
+            var idx: usize = 0;
+            while (idx < limb_s and a[lo_n + idx] == 0) : (idx += 1) {
+                dst[idx] = 0;
+            }
+            var top_br: Limb = 0;
+            if (idx < limb_s) {
+                dst[idx] = 0 -% a[lo_n + idx];
+                for (idx + 1 .. limb_s) |i| {
+                    dst[i] = ~a[lo_n + i];
+                }
+                top_br = add_sub.subLimb(dst[limb_s..L], a[0..lo_n], 1);
+            } else {
+                @memcpy(dst[limb_s..L], a[0..lo_n]);
+            }
+            dst[L] = if (top_br != 0) add_sub.addLimb(dst[0..L], dst[0..L], 1) else 0;
+        } else {
+            var idx: usize = 0;
+            while (idx < lo_n and a[idx] == 0) : (idx += 1) {
+                dst[limb_s + idx] = 0;
+            }
+            if (idx < lo_n) {
+                dst[limb_s + idx] = 0 -% a[idx];
+                for (idx + 1 .. lo_n) |i| {
+                    dst[limb_s + i] = ~a[i];
+                }
+                const c_lo = add_sub.addLimb(dst[0..limb_s], a[lo_n..L], 1);
+                dst[L] = if (c_lo != 0) add_sub.addLimb(dst[limb_s..L], dst[limb_s..L], 1) else 0;
+            } else {
+                @memcpy(dst[0..limb_s], a[lo_n..L]);
+                dst[L] = 0;
+            }
+        }
+        assertCanonical(dst, L);
+        return;
+    }
+
+    var c_hi: Limb = 0;
+    if (limb_s == 0) {
         c_hi = shift_bit.shiftLeft(dst[0..L], a[0..L], bit_s);
     } else {
         const c_lo = shift_bit.shiftLeft(dst[limb_s..L], a[0..lo_n], bit_s);
@@ -172,6 +210,45 @@ fn fermatMul2ExpDisjoint(
         dst[L] = if (br != 0) add_sub.addLimb(dst[0..L], dst[0..L], 1) else 0;
     }
     assertCanonical(dst, L);
+}
+
+/// Multiply by `(sqrt(2))^exp_root mod (2^M + 1)` where `exp_root` is ODD.
+/// `sqrt(2) = 2^(3M/4) - 2^(M/4)` has exact order `4M = 256L`.
+fn fermatMulSqrt2OddDisjoint(
+    noalias dst: []Limb,
+    noalias a: []const Limb,
+    exp_root_in: usize,
+    L: usize,
+    noalias scratch: []Limb,
+) void {
+    const four_M = 256 * L;
+    var e = exp_root_in;
+    while (e >= four_M) e -= four_M;
+    std.debug.assert((e & 1) == 1);
+    const s = e >> 1;
+    fermatMul2ExpDisjoint(dst, a, s + 48 * L, L);
+    fermatMul2ExpDisjoint(scratch, a, s + 16 * L, L);
+    fermatSub(dst, dst, scratch, L);
+}
+
+/// Multiply by `(sqrt(2))^exp_root mod (2^M + 1)` where `sqrt(2) = 2^(3M/4) - 2^(M/4)` has
+/// exact order `4M = 256L`. Even exponents reduce to a pure shift `2^(exp_root/2)`; odd
+/// exponents occur only on the outermost stage when `K == 256*L / odd`.
+inline fn fermatMulRootDisjoint(
+    noalias dst: []Limb,
+    noalias a: []const Limb,
+    exp_root_in: usize,
+    L: usize,
+    noalias scratch: []Limb,
+) void {
+    const four_M = 256 * L;
+    var e = exp_root_in;
+    while (e >= four_M) e -= four_M;
+    if ((e & 1) == 0) {
+        fermatMul2ExpDisjoint(dst, a, e >> 1, L);
+    } else {
+        fermatMulSqrt2OddDisjoint(dst, a, e, L, scratch);
+    }
 }
 
 /// Pointwise Fermat product: `dst = (a * b) mod (2^M + 1)`. Safe for `dst == a`.
@@ -225,17 +302,18 @@ fn fermatSqr(
 }
 
 /// Single radix-4 DIF pass at transform length `len` (`len >= 4`).
-fn difRadix4Pass(buf: []Limb, K: usize, len: usize, L: usize, tmp: *[5][]Limb) void {
+fn difRadix4Pass(buf: []Limb, K: usize, len: usize, L: usize, tmp: *[6][]Limb) void {
     const stride = L + 1;
-    const two_M = 128 * L;
+    const four_M = 256 * L;
     const half_M = 32 * L;
     const q = len >> 2;
-    const w_step = two_M / len;
+    const w_step = four_M / len;
     const t0 = tmp[0];
     const t1 = tmp[1];
     const t2 = tmp[2];
     const t3 = tmp[3];
     const t4 = tmp[4];
+    const t5 = tmp[5];
 
     var block: usize = 0;
     while (block < K) : (block += len) {
@@ -255,39 +333,84 @@ fn difRadix4Pass(buf: []Limb, K: usize, len: usize, L: usize, tmp: *[5][]Limb) v
             fermatAdd(x2, t1, t3, L);
             fermatSub(x3, t1, t3, L);
         }
-        for (1..q) |j| {
-            const x0 = buf[(block + j) * stride .. (block + j + 1) * stride];
-            const x1 = buf[(block + j + q) * stride .. (block + j + q + 1) * stride];
-            const x2 = buf[(block + j + 2 * q) * stride .. (block + j + 2 * q + 1) * stride];
-            const x3 = buf[(block + j + 3 * q) * stride .. (block + j + 3 * q + 1) * stride];
-            fermatAdd(t0, x0, x2, L);
-            fermatSub(t1, x0, x2, L);
-            fermatAdd(t2, x1, x3, L);
-            fermatSub(t4, x1, x3, L);
-            fermatMul2ExpDisjoint(t3, t4, half_M, L);
-            fermatAdd(x0, t0, t2, L);
-            fermatSub(t4, t0, t2, L);
-            fermatMul2ExpDisjoint(x1, t4, 2 * j * w_step, L);
-            fermatAdd(t4, t1, t3, L);
-            fermatMul2ExpDisjoint(x2, t4, j * w_step, L);
-            fermatSub(t4, t1, t3, L);
-            fermatMul2ExpDisjoint(x3, t4, 3 * j * w_step, L);
+        if ((w_step & 1) == 0) {
+            const half_w = w_step >> 1;
+            for (1..q) |j| {
+                const x0 = buf[(block + j) * stride .. (block + j + 1) * stride];
+                const x1 = buf[(block + j + q) * stride .. (block + j + q + 1) * stride];
+                const x2 = buf[(block + j + 2 * q) * stride .. (block + j + 2 * q + 1) * stride];
+                const x3 = buf[(block + j + 3 * q) * stride .. (block + j + 3 * q + 1) * stride];
+                fermatAdd(t0, x0, x2, L);
+                fermatSub(t1, x0, x2, L);
+                fermatAdd(t2, x1, x3, L);
+                fermatSub(t4, x1, x3, L);
+                fermatMul2ExpDisjoint(t3, t4, half_M, L);
+                fermatAdd(x0, t0, t2, L);
+                fermatSub(t4, t0, t2, L);
+                fermatMul2ExpDisjoint(x1, t4, j * w_step, L);
+                fermatAdd(t4, t1, t3, L);
+                fermatMul2ExpDisjoint(x2, t4, j * half_w, L);
+                fermatSub(t4, t1, t3, L);
+                fermatMul2ExpDisjoint(x3, t4, 3 * j * half_w, L);
+            }
+        } else {
+            // Odd w_step (outermost stage only): split odd/even j to eliminate 50% branch mispredictions.
+            var j: usize = 1;
+            while (j < q) : (j += 2) {
+                const x0 = buf[(block + j) * stride .. (block + j + 1) * stride];
+                const x1 = buf[(block + j + q) * stride .. (block + j + q + 1) * stride];
+                const x2 = buf[(block + j + 2 * q) * stride .. (block + j + 2 * q + 1) * stride];
+                const x3 = buf[(block + j + 3 * q) * stride .. (block + j + 3 * q + 1) * stride];
+                fermatAdd(t0, x0, x2, L);
+                fermatSub(t1, x0, x2, L);
+                fermatAdd(t2, x1, x3, L);
+                fermatSub(t4, x1, x3, L);
+                fermatMul2ExpDisjoint(t3, t4, half_M, L);
+                fermatAdd(x0, t0, t2, L);
+                fermatSub(t4, t0, t2, L);
+                fermatMul2ExpDisjoint(x1, t4, j * w_step, L);
+                fermatAdd(t4, t1, t3, L);
+                fermatMulSqrt2OddDisjoint(x2, t4, j * w_step, L, t5);
+                fermatSub(t4, t1, t3, L);
+                fermatMulSqrt2OddDisjoint(x3, t4, 3 * j * w_step, L, t5);
+            }
+            j = 2;
+            while (j < q) : (j += 2) {
+                const x0 = buf[(block + j) * stride .. (block + j + 1) * stride];
+                const x1 = buf[(block + j + q) * stride .. (block + j + q + 1) * stride];
+                const x2 = buf[(block + j + 2 * q) * stride .. (block + j + 2 * q + 1) * stride];
+                const x3 = buf[(block + j + 3 * q) * stride .. (block + j + 3 * q + 1) * stride];
+                fermatAdd(t0, x0, x2, L);
+                fermatSub(t1, x0, x2, L);
+                fermatAdd(t2, x1, x3, L);
+                fermatSub(t4, x1, x3, L);
+                fermatMul2ExpDisjoint(t3, t4, half_M, L);
+                fermatAdd(x0, t0, t2, L);
+                fermatSub(t4, t0, t2, L);
+                fermatMul2ExpDisjoint(x1, t4, j * w_step, L);
+                fermatAdd(t4, t1, t3, L);
+                fermatMul2ExpDisjoint(x2, t4, (j >> 1) * w_step, L);
+                fermatSub(t4, t1, t3, L);
+                fermatMul2ExpDisjoint(x3, t4, 3 * (j >> 1) * w_step, L);
+            }
         }
     }
 }
 
 /// Single radix-4 DIT inverse pass at transform length `len` (`len >= 4`).
-fn ditRadix4Pass(buf: []Limb, K: usize, len: usize, L: usize, tmp: *[5][]Limb) void {
+fn ditRadix4Pass(buf: []Limb, K: usize, len: usize, L: usize, tmp: *[6][]Limb) void {
     const stride = L + 1;
     const two_M = 128 * L;
+    const four_M = 256 * L;
     const three_half_M = 96 * L;
     const q = len >> 2;
-    const w_step = two_M / len;
+    const w_step = four_M / len;
     const t0 = tmp[0];
     const t1 = tmp[1];
     const t2 = tmp[2];
     const t3 = tmp[3];
     const t4 = tmp[4];
+    const t5 = tmp[5];
 
     var block: usize = 0;
     while (block < K) : (block += len) {
@@ -307,23 +430,65 @@ fn ditRadix4Pass(buf: []Limb, K: usize, len: usize, L: usize, tmp: *[5][]Limb) v
             fermatAdd(x1, t1, t3, L);
             fermatSub(x3, t1, t3, L);
         }
-        for (1..q) |j| {
-            const x0 = buf[(block + j) * stride .. (block + j + 1) * stride];
-            const x1 = buf[(block + j + q) * stride .. (block + j + q + 1) * stride];
-            const x2 = buf[(block + j + 2 * q) * stride .. (block + j + 2 * q + 1) * stride];
-            const x3 = buf[(block + j + 3 * q) * stride .. (block + j + 3 * q + 1) * stride];
-            fermatMul2ExpDisjoint(t4, x1, two_M - 2 * j * w_step, L);
-            fermatAdd(t0, x0, t4, L);
-            fermatSub(t1, x0, t4, L);
-            fermatMul2ExpDisjoint(t3, x2, two_M - j * w_step, L);
-            fermatMul2ExpDisjoint(t4, x3, two_M - 3 * j * w_step, L);
-            fermatAdd(t2, t3, t4, L);
-            fermatSub(t4, t3, t4, L);
-            fermatMul2ExpDisjoint(t3, t4, three_half_M, L);
-            fermatAdd(x0, t0, t2, L);
-            fermatSub(x2, t0, t2, L);
-            fermatAdd(x1, t1, t3, L);
-            fermatSub(x3, t1, t3, L);
+        if ((w_step & 1) == 0) {
+            const half_w = w_step >> 1;
+            for (1..q) |j| {
+                const x0 = buf[(block + j) * stride .. (block + j + 1) * stride];
+                const x1 = buf[(block + j + q) * stride .. (block + j + q + 1) * stride];
+                const x2 = buf[(block + j + 2 * q) * stride .. (block + j + 2 * q + 1) * stride];
+                const x3 = buf[(block + j + 3 * q) * stride .. (block + j + 3 * q + 1) * stride];
+                fermatMul2ExpDisjoint(t4, x1, two_M - j * w_step, L);
+                fermatAdd(t0, x0, t4, L);
+                fermatSub(t1, x0, t4, L);
+                fermatMul2ExpDisjoint(t3, x2, two_M - j * half_w, L);
+                fermatMul2ExpDisjoint(t4, x3, two_M - 3 * j * half_w, L);
+                fermatAdd(t2, t3, t4, L);
+                fermatSub(t4, t3, t4, L);
+                fermatMul2ExpDisjoint(t3, t4, three_half_M, L);
+                fermatAdd(x0, t0, t2, L);
+                fermatSub(x2, t0, t2, L);
+                fermatAdd(x1, t1, t3, L);
+                fermatSub(x3, t1, t3, L);
+            }
+        } else {
+            var j: usize = 1;
+            while (j < q) : (j += 2) {
+                const x0 = buf[(block + j) * stride .. (block + j + 1) * stride];
+                const x1 = buf[(block + j + q) * stride .. (block + j + q + 1) * stride];
+                const x2 = buf[(block + j + 2 * q) * stride .. (block + j + 2 * q + 1) * stride];
+                const x3 = buf[(block + j + 3 * q) * stride .. (block + j + 3 * q + 1) * stride];
+                fermatMul2ExpDisjoint(t4, x1, two_M - j * w_step, L);
+                fermatAdd(t0, x0, t4, L);
+                fermatSub(t1, x0, t4, L);
+                fermatMulSqrt2OddDisjoint(t3, x2, four_M - j * w_step, L, t5);
+                fermatMulSqrt2OddDisjoint(t4, x3, four_M - 3 * j * w_step, L, t5);
+                fermatAdd(t2, t3, t4, L);
+                fermatSub(t4, t3, t4, L);
+                fermatMul2ExpDisjoint(t3, t4, three_half_M, L);
+                fermatAdd(x0, t0, t2, L);
+                fermatSub(x2, t0, t2, L);
+                fermatAdd(x1, t1, t3, L);
+                fermatSub(x3, t1, t3, L);
+            }
+            j = 2;
+            while (j < q) : (j += 2) {
+                const x0 = buf[(block + j) * stride .. (block + j + 1) * stride];
+                const x1 = buf[(block + j + q) * stride .. (block + j + q + 1) * stride];
+                const x2 = buf[(block + j + 2 * q) * stride .. (block + j + 2 * q + 1) * stride];
+                const x3 = buf[(block + j + 3 * q) * stride .. (block + j + 3 * q + 1) * stride];
+                fermatMul2ExpDisjoint(t4, x1, two_M - j * w_step, L);
+                fermatAdd(t0, x0, t4, L);
+                fermatSub(t1, x0, t4, L);
+                fermatMul2ExpDisjoint(t3, x2, two_M - (j >> 1) * w_step, L);
+                fermatMul2ExpDisjoint(t4, x3, two_M - 3 * (j >> 1) * w_step, L);
+                fermatAdd(t2, t3, t4, L);
+                fermatSub(t4, t3, t4, L);
+                fermatMul2ExpDisjoint(t3, t4, three_half_M, L);
+                fermatAdd(x0, t0, t2, L);
+                fermatSub(x2, t0, t2, L);
+                fermatAdd(x1, t1, t3, L);
+                fermatSub(x3, t1, t3, L);
+            }
         }
     }
 }
@@ -335,23 +500,24 @@ fn fftForwardDifOuter(
     L: usize,
     used_chunks: usize,
     tile: usize,
-    tmp: *[5][]Limb,
+    tmp: *[6][]Limb,
 ) void {
     const stride = L + 1;
-    const two_M = 128 * L;
+    const four_M = 256 * L;
     const t_diff = tmp[0];
+    const t_root = tmp[5];
     var len = K;
 
     // Top-stage zero-skipping when upper half is all zero
     if (len > tile and len >= 2 and used_chunks <= len / 2) {
         const half = len >> 1;
-        const w_step = two_M / len;
+        const w_step = four_M / len;
         if (used_chunks > 0) {
             @memcpy(buf[half * stride .. (half + 1) * stride], buf[0..stride]);
             for (1..used_chunks) |j| {
                 const u = buf[j * stride .. (j + 1) * stride];
                 const v = buf[(j + half) * stride .. (j + half + 1) * stride];
-                fermatMul2ExpDisjoint(v, u, j * w_step, L);
+                fermatMulRootDisjoint(v, u, j * w_step, L, t_root);
             }
         }
         len = half;
@@ -363,7 +529,7 @@ fn fftForwardDifOuter(
 
     if (len > tile) {
         const half = len >> 1;
-        const w_step = two_M / len;
+        const w_step = four_M / len;
         var block: usize = 0;
         while (block < K) : (block += len) {
             {
@@ -378,7 +544,7 @@ fn fftForwardDifOuter(
                 const v = buf[(block + j + half) * stride .. (block + j + half + 1) * stride];
                 fermatSub(t_diff, u, v, L);
                 fermatAdd(u, u, v, L);
-                fermatMul2ExpDisjoint(v, t_diff, j * w_step, L);
+                fermatMulRootDisjoint(v, t_diff, j * w_step, L, t_root);
             }
         }
     }
@@ -389,7 +555,7 @@ fn fftForwardDifTile(
     sub: []Limb,
     tile: usize,
     L: usize,
-    tmp: *[5][]Limb,
+    tmp: *[6][]Limb,
 ) void {
     const stride = L + 1;
     const t_diff = tmp[0];
@@ -414,7 +580,7 @@ fn fftInverseDitTile(
     sub: []Limb,
     tile: usize,
     L: usize,
-    tmp: *[5][]Limb,
+    tmp: *[6][]Limb,
 ) void {
     const stride = L + 1;
     const t_v = tmp[0];
@@ -443,11 +609,12 @@ fn fftInverseDitOuter(
     K: usize,
     L: usize,
     tile: usize,
-    tmp: *[5][]Limb,
+    tmp: *[6][]Limb,
 ) void {
     const stride = L + 1;
-    const two_M = 128 * L;
+    const four_M = 256 * L;
     const t_v = tmp[0];
+    const t_root = tmp[5];
     var len: usize = tile;
     while (len * 4 <= K) {
         len <<= 2;
@@ -456,7 +623,7 @@ fn fftInverseDitOuter(
     if (len < K) {
         len <<= 1;
         const half = len >> 1;
-        const w_step = two_M / len;
+        const w_step = four_M / len;
         var block: usize = 0;
         while (block < K) : (block += len) {
             {
@@ -469,7 +636,7 @@ fn fftInverseDitOuter(
             for (1..half) |j| {
                 const u = buf[(block + j) * stride .. (block + j + 1) * stride];
                 const v = buf[(block + j + half) * stride .. (block + j + half + 1) * stride];
-                fermatMul2ExpDisjoint(t_v, v, two_M - j * w_step, L);
+                fermatMulRootDisjoint(t_v, v, four_M - j * w_step, L, t_root);
                 fermatSub(v, u, t_v, L);
                 fermatAdd(u, u, t_v, L);
             }
@@ -497,7 +664,7 @@ const SsaParams = struct {
     kb: usize,
 };
 
-fn chooseParams(a_len: usize, b_len: usize) SsaParams {
+fn chooseParams(a_len: usize, b_len: usize, is_sqr: bool) SsaParams {
     const P = a_len + b_len;
     const k: u6 = if (P <= 512)
         5
@@ -507,13 +674,13 @@ fn chooseParams(a_len: usize, b_len: usize) SsaParams {
         7
     else if (P <= 6144)
         8
-    else if (P <= 20480)
+    else if (P <= 12288)
         9
-    else if (P <= 81920)
+    else if (P <= 49152)
         10
-    else if (P <= 262144)
+    else if (P <= 196608)
         11
-    else if (P <= 1048576)
+    else if (P <= 786432)
         12
     else
         13;
@@ -529,9 +696,17 @@ fn chooseParams(a_len: usize, b_len: usize) SsaParams {
     const extra_bits: usize = @as(usize, 64 - @clz(min_k)) + 1;
     const min_bits: usize = 128 * m + extra_bits;
     const raw_L: usize = (min_bits + 63) / 64;
-    const align_L: usize = if (k <= 7) 1 else (@as(usize, 1) << @intCast(k - 7));
-    const L = ((raw_L + align_L - 1) / align_L) * align_L;
-    std.debug.assert((128 * L) % K == 0);
+    // Keep L even for k >= 4 so quarter-turn shifts (half_M = 32*L, three_half_M = 96*L)
+    // are exact limb rotations (bit_s == 0, single-pass fused shift-negate).
+    // Use sqrt(2) half-alignment (order 4M = 256L) only when the smaller ring L saves enough
+    // pointwise + inner-FFT work to comfortably beat the single outermost sqrt(2) stage.
+    const align_pow2: usize = if (k <= 7) 2 else (@as(usize, 1) << @intCast(k - 7));
+    const align_sqrt2: usize = if (k <= 8) 2 else (@as(usize, 1) << @intCast(k - 8));
+    const L_pow2 = ((raw_L + align_pow2 - 1) / align_pow2) * align_pow2;
+    const L_sqrt2 = ((raw_L + align_sqrt2 - 1) / align_sqrt2) * align_sqrt2;
+    const scale: usize = if (is_sqr) 40 else 24;
+    const L = if (L_sqrt2 < L_pow2 and scale * (L_pow2 - L_sqrt2) >= L_pow2) L_sqrt2 else L_pow2;
+    std.debug.assert((256 * L) % K == 0);
     return .{ .k = k, .K = K, .m = m, .L = L, .ka = ka, .kb = kb };
 }
 
@@ -578,9 +753,9 @@ fn scaleAndRecombine(
 /// Schönhage–Strassen multiplication: `rp[0 .. a.len + b.len] = a * b`.
 pub fn mulSchonhageStrassen(allocator: memory.Allocator, rp: []Limb, a: []const Limb, b: []const Limb) memory.Allocator.Error!void {
     std.debug.assert(a.len >= 1 and b.len >= 1 and rp.len == a.len + b.len);
-    const p = chooseParams(a.len, b.len);
+    const p = chooseParams(a.len, b.len, false);
     const stride = p.L + 1;
-    const total = 2 * p.K * stride + 5 * stride + 2 * p.L;
+    const total = 2 * p.K * stride + 6 * stride + 2 * p.L;
     const mem = try memory.allocLimbs(allocator, total);
     defer memory.freeLimbs(allocator, mem);
 
@@ -589,8 +764,8 @@ pub fn mulSchonhageStrassen(allocator: memory.Allocator, rp: []Limb, a: []const 
     off += p.K * stride;
     const buf_b = mem[off .. off + p.K * stride];
     off += p.K * stride;
-    var tmps: [5][]Limb = undefined;
-    for (0..5) |i| {
+    var tmps: [6][]Limb = undefined;
+    for (0..6) |i| {
         tmps[i] = mem[off .. off + stride];
         off += stride;
     }
@@ -625,17 +800,17 @@ pub fn mulSchonhageStrassen(allocator: memory.Allocator, rp: []Limb, a: []const 
 /// Schönhage–Strassen squaring: `rp[0 .. 2 * a.len] = a^2` (single forward + single inverse FFT!).
 pub fn squareSchonhageStrassen(allocator: memory.Allocator, rp: []Limb, a: []const Limb) memory.Allocator.Error!void {
     std.debug.assert(a.len >= 1 and rp.len == 2 * a.len);
-    const p = chooseParams(a.len, a.len);
+    const p = chooseParams(a.len, a.len, true);
     const stride = p.L + 1;
-    const total = p.K * stride + 5 * stride + 2 * p.L;
+    const total = p.K * stride + 6 * stride + 2 * p.L;
     const mem = try memory.allocLimbs(allocator, total);
     defer memory.freeLimbs(allocator, mem);
 
     var off: usize = 0;
     const buf_a = mem[off .. off + p.K * stride];
     off += p.K * stride;
-    var tmps: [5][]Limb = undefined;
-    for (0..5) |i| {
+    var tmps: [6][]Limb = undefined;
+    for (0..6) |i| {
         tmps[i] = mem[off .. off + stride];
         off += stride;
     }
@@ -707,10 +882,54 @@ test "SSA Fermat ring arithmetic and FFT mul/sqr match schoolbook" {
             fermatMul2ExpDisjoint(&out, &y, 256 - s, L);
             try std.testing.expectEqualSlices(Limb, &neg1, &out);
         }
+
+        // Verify sqrt(2) root-of-unity arithmetic: (sqrt(2))^2 == 2, order == 4M == 512,
+        // and round-trip x * r^e * r^(4M - e) == x for odd and even exponents.
+        var scratch: [3]Limb = undefined;
+        var y: [3]Limb = undefined;
+        var two = [_]Limb{ 2, 0, 0 };
+        fermatMulRootDisjoint(&y, &one, 1, L, &scratch);
+        fermatMulRootDisjoint(&out, &y, 1, L, &scratch);
+        try std.testing.expectEqualSlices(Limb, &two, &out);
+        fermatMulRootDisjoint(&out, &one, 256, L, &scratch);
+        try std.testing.expectEqualSlices(Limb, &neg1, &out);
+        fermatMulRootDisjoint(&out, &one, 512, L, &scratch);
+        try std.testing.expectEqualSlices(Limb, &one, &out);
+
+        for ([_]usize{ 0, 1, 2, 3, 7, 127, 128, 129, 255, 256, 257, 383, 511 }) |e| {
+            fermatMulRootDisjoint(&y, &x, e, L, &scratch);
+            fermatMulRootDisjoint(&out, &y, 512 - e, L, &scratch);
+            try std.testing.expectEqualSlices(Limb, &x, &out);
+
+            fermatMulRootDisjoint(&y, &neg1, e, L, &scratch);
+            fermatMulRootDisjoint(&out, &y, 512 - e, L, &scratch);
+            try std.testing.expectEqualSlices(Limb, &neg1, &out);
+        }
+
+        // Verify fused limb-aligned (bit_s == 0) zero-wrap / zero-pos / all-ones boundaries (L = 3)
+        const L3: usize = 3;
+        const cases3 = [_][4]Limb{
+            .{ 0, 0, 1, 0 }, // pos == 0 for limb_s == 1
+            .{ 1, 0, 0, 0 }, // wrap == 0 for limb_s == 1
+            .{ 1, 0, max, 0 }, // wrap - pos == -1 (carries into dst[L] = 1)
+            .{ 0, 1, max, 0 },
+            .{ max, max, 1, 0 },
+            .{ 0, 0, 0, 1 }, // -1
+        };
+        for (cases3) |c3| {
+            for ([_]usize{ 64, 128, 192, 256, 320 }) |s3| {
+                var t3a: [4]Limb = undefined;
+                var t3b: [4]Limb = undefined;
+                fermatMul2ExpDisjoint(&t3a, &c3, s3, L3);
+                fermatMul2ExpDisjoint(&t3b, &t3a, 384 - s3, L3);
+                try std.testing.expectEqualSlices(Limb, &c3, &t3b);
+            }
+        }
     }
 
-    // 2. Full SSA mul and sqr against schoolbook / Toom across varied sizes and shapes
-    inline for (.{ 16, 33, 64, 128, 257, 512, 1024 }) |n| {
+    // 2. Full SSA mul and sqr against independent schoolbook / Toom across varied sizes and shapes
+    // (including 2048 and 4096 to exercise k = 8, 9 with odd sqrt(2) twiddle exponents)
+    inline for (.{ 16, 33, 64, 128, 257, 512, 1024, 2048, 4096 }) |n| {
         const a = try alloc.alloc(Limb, n);
         defer alloc.free(a);
         const b = try alloc.alloc(Limb, n);
@@ -725,21 +944,34 @@ test "SSA Fermat ring arithmetic and FFT mul/sqr match schoolbook" {
             b[i] = rnd.int(Limb);
         }
         try mulSchonhageStrassen(alloc, r_ssa, a, b);
-        try mul_fast.mulEqualDispatch(alloc, r_ref, a, b);
+        if (n >= 1024) {
+            try mul_fast.mulToom66(alloc, r_ref, a, b);
+        } else {
+            try mul_fast.mulEqualDispatch(alloc, r_ref, a, b);
+        }
         try std.testing.expectEqualSlices(Limb, r_ref, r_ssa);
 
         try squareSchonhageStrassen(alloc, r_ssa, a);
-        try mul_fast.squareDispatch(alloc, r_ref, a);
+        if (n >= 1024) {
+            try mul_fast.squareToom6(alloc, r_ref, a);
+        } else {
+            try mul_fast.squareDispatch(alloc, r_ref, a);
+        }
         try std.testing.expectEqualSlices(Limb, r_ref, r_ssa);
 
         // All-0xFFFF extremes
         @memset(a, max);
         try squareSchonhageStrassen(alloc, r_ssa, a);
-        try mul_fast.squareDispatch(alloc, r_ref, a);
+        if (n >= 1024) {
+            try mul_fast.squareToom6(alloc, r_ref, a);
+        } else {
+            try mul_fast.squareDispatch(alloc, r_ref, a);
+        }
         try std.testing.expectEqualSlices(Limb, r_ref, r_ssa);
     }
 
-    // 3. Unbalanced SSA multiplication
+    // 3. Unbalanced SSA multiplication (including ka > K/2 at k = 9, L = 34 to exercise
+    // difRadix4Pass / ditRadix4Pass odd-w_step sqrt(2) branches directly).
     {
         var a: [300]Limb = undefined;
         var b: [180]Limb = undefined;
@@ -750,5 +982,26 @@ test "SSA Fermat ring arithmetic and FFT mul/sqr match schoolbook" {
         try mulSchonhageStrassen(alloc, &r_ssa, &a, &b);
         _ = mul_base.mulBasecase(&r_ref, &a, &b);
         try std.testing.expectEqualSlices(Limb, &r_ref, &r_ssa);
+
+        const a2 = try alloc.alloc(Limb, 5000);
+        defer alloc.free(a2);
+        const b2 = try alloc.alloc(Limb, 2500);
+        defer alloc.free(b2);
+        const r2_ssa = try alloc.alloc(Limb, 7500);
+        defer alloc.free(r2_ssa);
+        const r2_ref = try alloc.alloc(Limb, 7500);
+        defer alloc.free(r2_ref);
+        for (a2) |*v| v.* = rnd.int(Limb);
+        for (b2) |*v| v.* = rnd.int(Limb);
+        try mulSchonhageStrassen(alloc, r2_ssa, a2, b2);
+        // Independent verification via 2x1 Toom-6h blocks: a2 = a2[0..2500] + a2[2500..5000]*B^2500
+        try mul_fast.mulToom66(alloc, r2_ref[0..5000], a2[0..2500], b2);
+        @memset(r2_ref[5000..7500], 0);
+        const hi_prod = try alloc.alloc(Limb, 5000);
+        defer alloc.free(hi_prod);
+        try mul_fast.mulToom66(alloc, hi_prod, a2[2500..5000], b2);
+        const c = add_sub.addEqual(r2_ref[2500..7500], r2_ref[2500..7500], hi_prod);
+        try std.testing.expectEqual(@as(Limb, 0), c);
+        try std.testing.expectEqualSlices(Limb, r2_ref, r2_ssa);
     }
 }
