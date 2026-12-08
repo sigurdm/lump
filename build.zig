@@ -199,6 +199,12 @@ pub fn build(b: *std.Build) void {
         "pc-prefix",
         "Prefix written into installed pkg-config files (defaults to relocatable ${pcfiledir}/../..)",
     );
+    const libc_file_opt = b.option(
+        []const u8,
+        "libc",
+        "Path to a Zig libc specification file applied to target C-ABI libraries (e.g. Android NDK or iOS SDK)",
+    );
+    const target_libc_file: ?std.Build.LazyPath = if (libc_file_opt) |p| .{ .cwd_relative = p } else null;
 
     const trimmed_libdir = if (libdir_opt.len > 1) std.mem.trimEnd(u8, libdir_opt, "/\\") else libdir_opt;
     const libdir_raw = if (trimmed_libdir.len == 0) "lib" else trimmed_libdir;
@@ -292,6 +298,11 @@ pub fn build(b: *std.Build) void {
     gmpxx_static_lib.root_module.linkLibrary(
         if (!b.isRoot() and linkage == .dynamic) shared_lib else static_lib,
     );
+    if (target_libc_file) |lf| {
+        static_lib.setLibCFile(lf);
+        shared_lib.setLibCFile(lf);
+        gmpxx_static_lib.setLibCFile(lf);
+    }
 
     if (b.isRoot()) {
         const supports_shared = !target.result.cpu.arch.isWasm() and target.result.os.tag != .freestanding;

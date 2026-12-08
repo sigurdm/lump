@@ -34,6 +34,7 @@ Build options:
 - `-Dstrip=true|false` (defaults to `true` for Release builds and `false` for `Debug`)
 - `-Dlibdir=<dir>` (library install directory relative to `--prefix` or absolute path for `pkg-config`, e.g. `lib64` or `lib/x86_64-linux-gnu`; defaults to `lib`)
 - `-Dpc-prefix=<prefix>` (prefix written into `.pc` files; defaults to relocatable `${pcfiledir}/..` paths)
+- `-Dlibc=<path>` (path to a Zig `--libc` specification file applied only to cross-compiled C-ABI artifacts, e.g. Android NDK or iOS SDK, without overriding the host build runner's libc)
 
 `build.zig` also includes steps for installing (`zig build -Doptimize=ReleaseFast --prefix /usr/local`) and for running differential tests, hardening/sanitizers, fuzzing, constant-time checks, coverage, drop-in/downstream consumer suites, or benchmarks against a local GMP installation (`zig build check`, `zig build diff`, `zig build bench`, etc.; run `zig build --help` for the full list).
 

@@ -286,14 +286,14 @@ jobs:
             cat > "build/ios-test/${OUT_DIR}-libc.txt" <<EOF
           include_dir=${SDK_PATH}/usr/include
           sys_include_dir=${SDK_PATH}/usr/include
+          cc_dir=
           crt_dir=${SDK_PATH}/usr/lib
           msvc_lib_dir=
           kernel32_lib_dir=
-          gcc_dir=
           darwin_sdk_dir=${SDK_PATH}
           EOF
             zig build -Dtarget="$ZIG_TARGET" -Dlinkage=static -Doptimize=ReleaseFast \
-              --libc "build/ios-test/${OUT_DIR}-libc.txt" \
+              -Dlibc="build/ios-test/${OUT_DIR}-libc.txt" \
               --prefix "build/${OUT_DIR}"
 
             # 3. Compile and link C smoke + dropin tests with Xcode clang against libgmp.a
@@ -718,13 +718,14 @@ jobs:
           cat > build/android-test/android-libc.txt <<EOF
           include_dir=${SYSROOT}/usr/include
           sys_include_dir=${SYSROOT}/usr/include/aarch64-linux-android
-          crt_dir=${SYSROOT}/usr/lib/aarch64-linux-android/29
           cc_dir=${SYSROOT}/usr/lib/aarch64-linux-android/29
+          crt_dir=${SYSROOT}/usr/lib/aarch64-linux-android/29
           msvc_lib_dir=
           kernel32_lib_dir=
+          darwin_sdk_dir=
           EOF
           zig build -Dtarget=aarch64-linux-android.29 -Doptimize=ReleaseFast \
-            --libc build/android-test/android-libc.txt
+            -Dlibc=build/android-test/android-libc.txt
 
           # 3. Verify ELF architecture, 16 KB PT_LOAD alignment (Android API 35 ps16k), and non-exec stack
           readelf -hW zig-out/lib/libgmp.so | grep -q "AArch64"
