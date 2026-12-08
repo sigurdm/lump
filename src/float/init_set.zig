@@ -1023,7 +1023,7 @@ test "mpf types.clampCast saturates out-of-range values without panic" {
     try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), types.clampCast(i32, @as(i64, 3_000_000_000)));
     try std.testing.expectEqual(@as(i32, std.math.minInt(i32)), types.clampCast(i32, @as(i64, -3_000_000_000)));
     try std.testing.expectEqual(@as(i32, -42), types.clampCast(i32, @as(i64, -42)));
-    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), types.clampCast(u32, @as(usize, 5_000_000_000)));
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), types.clampCast(u32, @as(u64, 5_000_000_000)));
 }
 
 test "mpf getDigitsAlloc power-of-2 vs power-of-10 boundaries, odd bases, and overflow guards" {

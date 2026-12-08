@@ -930,6 +930,7 @@ test "mpf _mp_prec stored limb invariant" {
     try std.testing.expect(!(try approxEqual(allocator, &tmp, &x2, std.math.maxInt(usize))));
     try std.testing.expect(try approxEqual(allocator, &tmp, &tmp, std.math.maxInt(usize)));
     // mul2exp/div2exp with huge shift must saturate safely without Exp overflow
-    try mul2Exp(allocator, &x1, &tmp, @as(usize, 1) << 40);
-    try div2Exp(allocator, &x1, &tmp, @as(usize, 1) << 40);
+    const huge_shift: usize = @as(usize, 1) << (@bitSizeOf(usize) - 2);
+    try mul2Exp(allocator, &x1, &tmp, huge_shift);
+    try div2Exp(allocator, &x1, &tmp, huge_shift);
 }

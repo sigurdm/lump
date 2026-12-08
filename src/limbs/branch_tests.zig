@@ -264,7 +264,7 @@ test "branch edges: mul_fast Toom-22/Toom-33 sign combos, absDiffZext, and unbal
         var b: [n]Limb = undefined;
 
         // Case A: a1 has top limb == 0 while a0 > a1, b1 > b0 -> opposite signs + zero top in absDiffZext
-        for (0..lo) |i| a[i] = 0x5555555555555555 +% i;
+        for (0..lo) |i| a[i] = 0x5555555555555555 +% @as(Limb, i);
         for (lo..n) |i| a[i] = 0;
         a[lo] = 1; // so x[n-1] == 0 in x[y.len..x.len] loop of absDiffZext!
         for (0..lo) |i| b[i] = 1;
@@ -333,7 +333,7 @@ test "branch edges: ntt CRT branches and 8192-limb FFT threshold dispatch" {
         var a: [n]Limb = undefined;
         var b: [n]Limb = undefined;
         for (0..n) |i| {
-            a[i] = if ((i & 1) == 0) max else 0x0001000200030004 +% i;
+            a[i] = if ((i & 1) == 0) max else 0x0001000200030004 +% @as(Limb, i);
             b[i] = 0x5555666677778888 ^ (@as(Limb, i) *% 0x9e3779b97f4a7c15);
         }
         var rp_ntt: [2 * n]Limb = undefined;

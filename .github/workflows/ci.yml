@@ -252,6 +252,62 @@ jobs:
           clang++ -std=c++17 -O2 -Wall -Wextra -UNDEBUG -Izig-out/include tests/diff/test_gmpxx_streams.cpp zig-out/lib/libgmpxx.a zig-out/lib/libgmp.a -o build/macos-test/streams_static
           ./build/macos-test/streams_static
 
+      - name: Cross-compile pure-Zig lump and C ABI libgmp for iOS (device + simulator)
+        run: |
+          mkdir -p build/ios-test
+          cat > build/ios-test/zig_smoke.zig <<'EOF'
+          const std = @import("std");
+          const lump = @import("lump");
+          export fn lump_ios_smoke(seed: u64) u64 {
+              const gpa = std.heap.page_allocator;
+              var a = lump.Int.initInt(gpa, seed) catch return 0;
+              defer a.deinit(gpa);
+              var b = lump.Int.initInt(gpa, @as(u128, 1) << 100) catch return 0;
+              defer b.deinit(gpa);
+              a.mul(gpa, &a, &b) catch return 0;
+              var q = lump.Rational.initRatio(gpa, 6, 9) catch return 0;
+              defer q.deinit(gpa);
+              return @as(u64, a.bitLength()) ^ @as(u64, q.numerator().bitLength());
+          }
+          EOF
+
+          for pair in "aarch64-ios:iphoneos:ios-device:IOS" "aarch64-ios-simulator:iphonesimulator:ios-sim:IOSSIMULATOR"; do
+            IFS=':' read -r ZIG_TARGET SDK_NAME OUT_DIR EXPECTED_PLAT <<< "$pair"
+            SDK_PATH="$(xcrun --sdk "$SDK_NAME" --show-sdk-path)"
+            echo "=== Building $ZIG_TARGET (SDK: $SDK_PATH) ==="
+
+            # 1. Pure-Zig lump module object (zero libc)
+            zig build-obj -target "$ZIG_TARGET" -OReleaseFast \
+              --dep lump -Mroot=build/ios-test/zig_smoke.zig \
+              -Mlump=src/lump.zig \
+              -femit-bin="build/ios-test/zig_smoke_${OUT_DIR}.o"
+
+            # 2. C ABI static libgmp.a + libgmpxx.a via Xcode iOS SDK
+            cat > "build/ios-test/${OUT_DIR}-libc.txt" <<EOF
+          include_dir=${SDK_PATH}/usr/include
+          sys_include_dir=${SDK_PATH}/usr/include
+          crt_dir=${SDK_PATH}/usr/lib
+          msvc_lib_dir=
+          kernel32_lib_dir=
+          gcc_dir=
+          darwin_sdk_dir=${SDK_PATH}
+          EOF
+            zig build -Dtarget="$ZIG_TARGET" -Dlinkage=static -Doptimize=ReleaseFast \
+              --libc "build/ios-test/${OUT_DIR}-libc.txt" \
+              --prefix "build/${OUT_DIR}"
+
+            # 3. Compile and link C smoke + dropin tests with Xcode clang against libgmp.a
+            xcrun --sdk "$SDK_NAME" clang -arch arm64 -O2 -Wall -Wextra -UNDEBUG \
+              -I"build/${OUT_DIR}/include" tests/integration/win_llp64_smoke.c \
+              "build/${OUT_DIR}/lib/libgmp.a" -o "build/ios-test/smoke_${OUT_DIR}"
+            xcrun --sdk "$SDK_NAME" clang -arch arm64 -O2 -Wall -Wextra -UNDEBUG \
+              -I"build/${OUT_DIR}/include" tests/integration/dropin_c.c \
+              "build/${OUT_DIR}/lib/libgmp.a" -o "build/ios-test/dropin_${OUT_DIR}"
+
+            otool -hv "build/ios-test/smoke_${OUT_DIR}" | grep -q "ARM64"
+            vtool -show-build "build/ios-test/smoke_${OUT_DIR}" | grep -q "platform ${EXPECTED_PLAT}"
+          done
+
   windows-x86_64:
     name: Windows x86_64 (LLP64)
     runs-on: windows-latest
@@ -476,3 +532,219 @@ jobs:
       - name: Run differential branch-edge suite, llvm-cov branch summary, and kcov
         run: |
           zig build coverage -- --cc=clang --cxx=clang++ --system-ref --require-tools
+
+  wasm32:
+    name: WebAssembly wasm32 (WASI + freestanding)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl xz-utils
+
+      - name: Cache Zig
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zig-0.17.1
+          key: zig-0.17.1-x86_64-linux
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          if [ ! -x "$HOME/.local/zig-0.17.1/zig" ]; then
+            mkdir -p "$HOME/.local/zig-0.17.1"
+            curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz
+            echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  /tmp/zig.tar.xz" | sha256sum -c -
+            tar -xJf /tmp/zig.tar.xz --strip-components=1 -C "$HOME/.local/zig-0.17.1"
+            rm -f /tmp/zig.tar.xz
+          fi
+          echo "$HOME/.local/zig-0.17.1" >> "$GITHUB_PATH"
+
+      - name: Cache Wasmtime
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/wasmtime-29.0.1
+          key: wasmtime-29.0.1-x86_64-linux
+
+      - name: Install Wasmtime 29.0.1
+        run: |
+          if [ ! -x "$HOME/.local/wasmtime-29.0.1/wasmtime" ]; then
+            mkdir -p "$HOME/.local/wasmtime-29.0.1"
+            curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v29.0.1/wasmtime-v29.0.1-x86_64-linux.tar.xz -o /tmp/wasmtime.tar.xz
+            echo "579ec7086f34ff6bbc53483ae00f660be1570f3ef10af0880a4ba9867067a77c  /tmp/wasmtime.tar.xz" | sha256sum -c -
+            tar -xJf /tmp/wasmtime.tar.xz --strip-components=1 -C "$HOME/.local/wasmtime-29.0.1"
+            rm -f /tmp/wasmtime.tar.xz
+          fi
+          echo "$HOME/.local/wasmtime-29.0.1" >> "$GITHUB_PATH"
+
+      - name: Build and execute wasm32-wasi suites (Debug + ReleaseFast + C integration)
+        run: |
+          zig version
+          wasmtime --version
+
+          # Default standalone wasm32-wasi build must default to static linkage
+          zig build -Dtarget=wasm32-wasi -Doptimize=ReleaseFast
+          test -f zig-out/lib/libgmp.a
+          test ! -f zig-out/lib/libgmp.so
+
+          # Execute all Zig + C-ABI unit tests under wasmtime (Debug + ReleaseFast)
+          zig build build-test -Dtarget=wasm32-wasi -Doptimize=Debug
+          wasmtime zig-out/bin/lump-zig-tests.wasm
+          wasmtime zig-out/bin/lump-tests.wasm
+
+          zig build build-test -Dtarget=wasm32-wasi -Doptimize=ReleaseFast
+          wasmtime zig-out/bin/lump-zig-tests.wasm
+          wasmtime zig-out/bin/lump-tests.wasm
+
+          # Compile and execute C smoke + dropin tests against libgmp.a under wasmtime
+          mkdir -p build/wasm-test
+          zig cc -target wasm32-wasi -O2 -Wall -Wextra -UNDEBUG -Izig-out/include \
+            tests/integration/win_llp64_smoke.c zig-out/lib/libgmp.a -o build/wasm-test/smoke.wasm
+          wasmtime build/wasm-test/smoke.wasm
+
+          zig cc -target wasm32-wasi -O2 -Wall -Wextra -UNDEBUG -Izig-out/include \
+            tests/integration/dropin_c.c zig-out/lib/libgmp.a -o build/wasm-test/dropin_c.wasm
+          wasmtime build/wasm-test/dropin_c.wasm
+
+      - name: Build and execute pure-Zig wasm32-freestanding module (std.heap.wasm_allocator)
+        run: |
+          mkdir -p build/wasm-free
+          cat > build/wasm-free/main.zig <<'EOF'
+          const std = @import("std");
+          const lump = @import("lump");
+
+          export fn lump_freestanding_smoke(seed: u64) u64 {
+              const gpa = std.heap.wasm_allocator;
+              var a = lump.Int.initInt(gpa, seed) catch return 0;
+              defer a.deinit(gpa);
+              var b = lump.Int.initInt(gpa, @as(u128, 1) << 100) catch return 0;
+              defer b.deinit(gpa);
+              a.mul(gpa, &a, &b) catch return 0;
+
+              // Force >128-limb decimal formatNumber path (exercises fallbackAllocator -> wasm_allocator)
+              var big = lump.Int.initInt(gpa, @as(u64, 1)) catch return 0;
+              defer big.deinit(gpa);
+              big.shiftLeft(gpa, &big, 9000) catch return 0;
+              var sink: [4096]u8 = undefined;
+              var w = std.Io.Writer.fixed(&sink);
+              big.format(&w) catch {};
+
+              var q = lump.Rational.initRatio(gpa, 6, 9) catch return 0;
+              defer q.deinit(gpa);
+              var f = lump.Float.initFloat64(gpa, 128, 3.25) catch return 0;
+              defer f.deinit(gpa);
+              var rng = lump.Random.initMersenneTwister(gpa) catch return 0;
+              defer rng.deinit(gpa);
+              var out: [1]lump.Limb = undefined;
+              var tp: [1]lump.Limb = undefined;
+              _ = lump.constant_time.addLimb(&out, &.{seed}, 1, &tp);
+              return out[0] ^ @as(u64, q.numerator().bitLength()) ^ f.toU64() ^ @as(u64, w.end);
+          }
+          EOF
+          zig build-exe -target wasm32-freestanding -OReleaseFast -fno-entry -rdynamic \
+            --dep lump -Mroot=build/wasm-free/main.zig \
+            -Mlump=src/lump.zig \
+            -femit-bin=build/wasm-free/free.wasm
+          RESULT="$(wasmtime --invoke lump_freestanding_smoke build/wasm-free/free.wasm 42 | tail -n 1 | tr -d '[:space:]')"
+          echo "wasm32-freestanding smoke result: $RESULT"
+          [ "$RESULT" = "2748" ]
+
+  android-aarch64:
+    name: Android aarch64 (NDK + 16 KB ELF alignment)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils curl xz-utils
+
+      - name: Cache Zig
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zig-0.17.1
+          key: zig-0.17.1-x86_64-linux
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          if [ ! -x "$HOME/.local/zig-0.17.1/zig" ]; then
+            mkdir -p "$HOME/.local/zig-0.17.1"
+            curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz
+            echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  /tmp/zig.tar.xz" | sha256sum -c -
+            tar -xJf /tmp/zig.tar.xz --strip-components=1 -C "$HOME/.local/zig-0.17.1"
+            rm -f /tmp/zig.tar.xz
+          fi
+          echo "$HOME/.local/zig-0.17.1" >> "$GITHUB_PATH"
+
+      - name: Cross-compile pure-Zig lump and C ABI libgmp (static + 16 KB aligned shared) for Android aarch64
+        run: |
+          zig version
+          NDK="${ANDROID_NDK_LATEST_HOME:-}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          echo "Using Android NDK: $NDK"
+          test -d "$NDK"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          SYSROOT="$TOOLCHAIN/sysroot"
+          test -d "$SYSROOT"
+
+          mkdir -p build/android-test
+
+          # 1. Pure-Zig lump consumer object (zero libc)
+          cat > build/android-test/zig_smoke.zig <<'EOF'
+          const std = @import("std");
+          const lump = @import("lump");
+          export fn lump_android_smoke(seed: u64) u64 {
+              const gpa = std.heap.page_allocator;
+              var a = lump.Int.initInt(gpa, seed) catch return 0;
+              defer a.deinit(gpa);
+              var b = lump.Int.initInt(gpa, @as(u128, 1) << 100) catch return 0;
+              defer b.deinit(gpa);
+              a.mul(gpa, &a, &b) catch return 0;
+              var q = lump.Rational.initRatio(gpa, 6, 9) catch return 0;
+              defer q.deinit(gpa);
+              return @as(u64, a.bitLength()) ^ @as(u64, q.numerator().bitLength());
+          }
+          EOF
+          zig build-obj -target aarch64-linux-android -OReleaseFast \
+            --dep lump -Mroot=build/android-test/zig_smoke.zig \
+            -Mlump=src/lump.zig \
+            -femit-bin=build/android-test/zig_smoke.o
+
+          # 2. Build static libgmp.a + shared libgmp.so against NDK API 29 sysroot
+          cat > build/android-test/android-libc.txt <<EOF
+          include_dir=${SYSROOT}/usr/include
+          sys_include_dir=${SYSROOT}/usr/include/aarch64-linux-android
+          crt_dir=${SYSROOT}/usr/lib/aarch64-linux-android/29
+          cc_dir=${SYSROOT}/usr/lib/aarch64-linux-android/29
+          msvc_lib_dir=
+          kernel32_lib_dir=
+          EOF
+          zig build -Dtarget=aarch64-linux-android.29 -Doptimize=ReleaseFast \
+            --libc build/android-test/android-libc.txt
+
+          # 3. Verify ELF architecture, 16 KB PT_LOAD alignment (Android API 35 ps16k), and non-exec stack
+          readelf -hW zig-out/lib/libgmp.so | grep -q "AArch64"
+          readelf -lW zig-out/lib/libgmp.so
+          LOAD_LINES="$(readelf -lW zig-out/lib/libgmp.so | awk '$1 == "LOAD" { print $NF }')"
+          test -n "$LOAD_LINES"
+          for align in $LOAD_LINES; do
+            echo "PT_LOAD Align: $align"
+            ALIGN_DEC=$((align))
+            [ "$ALIGN_DEC" -ge 16384 ] && [ $((ALIGN_DEC % 16384)) -eq 0 ]
+          done
+          readelf -lW zig-out/lib/libgmp.so | grep GNU_STACK | grep -q " RW "
+          ! (readelf -lW zig-out/lib/libgmp.so | grep GNU_STACK | grep -q "RWE")
+          nm --defined-only -g -D zig-out/lib/libgmp.so | grep -q " mpz_add$"
+          nm --defined-only -g -D zig-out/lib/libgmp.so | grep -q " __gmpz_add$"
+          nm --defined-only -g -D zig-out/lib/libgmp.so | grep -q " mpn_sec_powm$"
+
+          # 4. Link C smoke + dropin tests against both libgmp.a and libgmp.so using NDK clang
+          NDK_CC="$TOOLCHAIN/bin/aarch64-linux-android29-clang"
+          "$NDK_CC" -O2 -Wall -Wextra -UNDEBUG -Izig-out/include \
+            tests/integration/win_llp64_smoke.c zig-out/lib/libgmp.a -lm -o build/android-test/smoke_static
+          "$NDK_CC" -O2 -Wall -Wextra -UNDEBUG -Izig-out/include \
+            tests/integration/dropin_c.c -Lzig-out/lib -lgmp -lm -o build/android-test/dropin_shared

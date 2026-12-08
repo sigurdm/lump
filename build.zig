@@ -272,6 +272,10 @@ pub fn build(b: *std.Build) void {
         .use_llvm = use_llvm_opt,
     });
     shared_lib.installHeader(gmp_header_lp, "gmp.h");
+    if (target.result.abi.isAndroid()) {
+        // Android API 35+ requires 16 KB ELF PT_LOAD alignment (ps16k).
+        shared_lib.link_z_max_page_size = 16384;
+    }
     if (target.result.os.tag.isDarwin()) {
         shared_lib.install_name = "@rpath/libgmp.10.dylib";
         shared_lib.headerpad_max_install_names = true;
@@ -290,8 +294,9 @@ pub fn build(b: *std.Build) void {
     );
 
     if (b.isRoot()) {
+        const supports_shared = !target.result.cpu.arch.isWasm() and target.result.os.tag != .freestanding;
         const want_static = linkage == null or linkage == .static;
-        const want_shared = (linkage == null and !sanitize_thread) or linkage == .dynamic;
+        const want_shared = (linkage == null and supports_shared and !sanitize_thread) or linkage == .dynamic;
 
         if (target.result.os.tag == .windows) {
             if (want_static) {

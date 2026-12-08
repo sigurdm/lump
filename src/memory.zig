@@ -139,9 +139,12 @@ pub fn mpAllocator() Allocator {
 }
 
 /// Allocator for internal formatting paths that cannot accept a caller allocator
-/// (avoids `std.heap.page_allocator` mmap syscalls while respecting C hooks when linked).
+/// (avoids `std.heap.page_allocator` mmap syscalls while respecting C hooks when linked
+/// and using `std.heap.wasm_allocator` on WebAssembly targets).
 pub fn fallbackAllocator() Allocator {
     if (builtin.link_libc) return mpAllocator();
+    if (builtin.cpu.arch.isWasm()) return std.heap.wasm_allocator;
+    if (builtin.single_threaded) return std.heap.page_allocator;
     return std.heap.smp_allocator;
 }
 
@@ -325,7 +328,7 @@ test "ScratchBuf.deinitSecure zeroes stack and heap allocations" {
     {
         var sb: ScratchBuffer(8) = .init(std.testing.failing_allocator);
         const s = try sb.slice(6);
-        for (s, 0..) |*w, i| w.* = 0xdeadbeef00000000 + i;
+        for (s, 0..) |*w, i| w.* = 0xdeadbeef00000000 + @as(Limb, i);
         sb.deinitSecure();
         for (sb.stack) |w| {
             try std.testing.expectEqual(@as(Limb, 0), w);
@@ -335,7 +338,7 @@ test "ScratchBuf.deinitSecure zeroes stack and heap allocations" {
     {
         var sb: ScratchBuffer(4) = .init(std.testing.allocator);
         const s = try sb.slice(12);
-        for (s, 0..) |*w, i| w.* = 0xcafebabe00000001 + i;
+        for (s, 0..) |*w, i| w.* = 0xcafebabe00000001 + @as(Limb, i);
         sb.scrub();
         for (sb.heap) |w| {
             try std.testing.expectEqual(@as(Limb, 0), w);
@@ -378,7 +381,7 @@ test "ScratchBuf.deinitSecure zeroes stack and heap allocations" {
         setMemoryFunctions(&ScrubProbe.myAlloc, &ScrubProbe.myRealloc, &ScrubProbe.myFree);
         var sb: ScratchBuffer(4) = .init(mpAllocator());
         const s = try sb.slice(12);
-        for (s, 0..) |*w, i| w.* = 0xcafebabe00000001 + i;
+        for (s, 0..) |*w, i| w.* = 0xcafebabe00000001 + @as(Limb, i);
         sb.deinitSecure();
         try std.testing.expect(ScrubProbe.all_zero_on_free);
         for (sb.stack) |w| {
