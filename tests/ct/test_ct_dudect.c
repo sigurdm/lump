@@ -54,56 +54,43 @@ static int cmp_double(const void *a, const void *b) {
     return (da > db) - (da < db);
 }
 
-/* Filter extreme outliers using shared combined-pool value thresholds (standard Dudect
- * percentile cropping without per-class rank-shift bias) before Welch's t-test. */
-static double trimmed_welch_t(const double *c0, size_t n0, const double *c1, size_t n1) {
-    static double pool[2 * DUDECT_FAST_PAIRS];
-    size_t n_tot = n0 + n1;
-    if (n_tot < 20) return 0.0;
-    memcpy(pool, c0, n0 * sizeof(double));
-    memcpy(pool + n0, c1, n1 * sizeof(double));
-    qsort(pool, n_tot, sizeof(double), cmp_double);
+/* Paired t-test on per-pair timing differences d[p] = c0[p] - c1[p].
+ * Both classes are measured back-to-back in balanced randomized order so common-mode VM
+ * frequency/boost drift cancels out inside each pair. Preempted pairs where either half
+ * exceeds the shared 85th-percentile ceiling are dropped symmetrically (both halves together),
+ * eliminating asymmetric truncation bias while increasing sensitivity to real leaks. */
+static double paired_trimmed_t(const double *c0, const double *c1, size_t n_pairs) {
+    static double pair_max[DUDECT_FAST_PAIRS];
+    static double diffs[DUDECT_FAST_PAIRS];
+    if (n_pairs < 20) return 0.0;
+    for (size_t i = 0; i < n_pairs; i++) {
+        pair_max[i] = (c0[i] > c1[i]) ? c0[i] : c1[i];
+    }
+    qsort(pair_max, n_pairs, sizeof(double), cmp_double);
+    double t_hi = pair_max[(n_pairs * 85) / 100];
 
-    double t_lo = pool[n_tot / 100];
-    double t_hi = pool[(n_tot * 85) / 100];
-
-    double m0 = 0.0, m1 = 0.0;
-    size_t k0 = 0, k1 = 0;
-    for (size_t i = 0; i < n0; i++) {
-        if (c0[i] >= t_lo && c0[i] <= t_hi) {
-            m0 += c0[i];
-            k0++;
+    size_t k = 0;
+    double mean = 0.0;
+    for (size_t i = 0; i < n_pairs; i++) {
+        if (c0[i] <= t_hi && c1[i] <= t_hi) {
+            double d = c0[i] - c1[i];
+            diffs[k++] = d;
+            mean += d;
         }
     }
-    for (size_t i = 0; i < n1; i++) {
-        if (c1[i] >= t_lo && c1[i] <= t_hi) {
-            m1 += c1[i];
-            k1++;
-        }
-    }
-    if (k0 < 10 || k1 < 10) return 0.0;
-    m0 /= (double)k0;
-    m1 /= (double)k1;
+    if (k < 20) return 0.0;
+    mean /= (double)k;
 
-    double v0 = 0.0, v1 = 0.0;
-    for (size_t i = 0; i < n0; i++) {
-        if (c0[i] >= t_lo && c0[i] <= t_hi) {
-            double d = c0[i] - m0;
-            v0 += d * d;
-        }
+    double var = 0.0;
+    for (size_t i = 0; i < k; i++) {
+        double e = diffs[i] - mean;
+        var += e * e;
     }
-    for (size_t i = 0; i < n1; i++) {
-        if (c1[i] >= t_lo && c1[i] <= t_hi) {
-            double d = c1[i] - m1;
-            v1 += d * d;
-        }
-    }
-    v0 /= (double)(k0 - 1);
-    v1 /= (double)(k1 - 1);
+    var /= (double)(k - 1);
 
-    double denom = sqrt(v0 / (double)k0 + v1 / (double)k1);
-    if (denom <= 1e-12) return 0.0;
-    return (m0 - m1) / denom;
+    double se = sqrt(var / (double)k);
+    if (se <= 1e-12) return 0.0;
+    return mean / se;
 }
 
 typedef enum {
@@ -269,8 +256,13 @@ static double measure_op(CtOp op) {
         }                            \
         t1 = read_timer();           \
     } while (0)
+    /* Balanced randomized-order pairing: every consecutive 2-pair block flips a fair coin
+     * to choose (0,1)+(1,0) vs (1,0)+(0,1), eliminating first-vs-second cache-order bias
+     * while preserving unpredictability against branch/prefetch predictors. */
+    int block_flip = 0;
     for (size_t p = 0; p < warmup + pairs; p++) {
-        int first = (p < warmup) ? (int)(p & 1U) : (int)(next_u64() & 1ULL);
+        if ((p & 1U) == 0) block_flip = (p < warmup) ? 0 : (int)(next_u64() & 1ULL);
+        int first = block_flip ^ (int)(p & 1U);
         for (int step = 0; step < 2; step++) {
             int cls = first ^ step;
             const ClassInputs *in = &cls_in[cls];
@@ -365,7 +357,8 @@ static double measure_op(CtOp op) {
 
     mpz_clears(zm, zb_pos, zb_neg, zb_zero, ze_small, ze_full, ze_sparse, ze_dense,
                zb_work, ze_work, zout, NULL);
-    return fabs(trimmed_welch_t(s0, n0, s1, n1));
+    assert(n0 == n1);
+    return fabs(paired_trimmed_t(s0, s1, n0));
 }
 
 int main(void) {
