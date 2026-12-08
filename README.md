@@ -1,10 +1,10 @@
 # lump
 
-`lump` (`0.1.0`) is a clean-room multi-precision arithmetic library for arbitrary-size integers, rationals, and floating-point numbers. It is written from scratch in Zig with no hand-written assembly, and provides a GMP 6.3.0-compatible C API (`gmp.h`, `libgmp`), header-only C++ expression templates (`gmpxx.h` + static compatibility archive `libgmpxx.a`), and a native Zig module (`lump`).
+`lump` (`0.1.0`) is a multi-precision arithmetic library for arbitrary-size integers, rationals, and floating-point numbers, written in Zig with no hand-written assembly. It provides a GMP 6.3.0-compatible C API (`gmp.h`, `libgmp`), header-only C++ expression templates (`gmpxx.h` + static compatibility archive `libgmpxx.a`), and a native Zig module (`lump`).
 
 It is quite fast in `ReleaseFast` builds, using sub-quadratic algorithms for large operands, though it is still not as fast as GMP on most operations (typically around 1.1x to 1.6x of GMP in benchmarks).
 
-The implementation is clean-room, written from public GMP documentation and textbook algorithms (see [CLEANROOM.md](CLEANROOM.md)), and dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+`lump` is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). It was developed from public GMP documentation and textbook algorithms with heavy assistance from AI coding agents, without inspecting GMP source code, headers, tests, or tuning tables, and is verified via black-box differential testing (see [CLEANROOM.md](CLEANROOM.md)).
 
 ## Platform support & versioning
 

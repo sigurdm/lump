@@ -1,8 +1,12 @@
-# Clean-room policy
+# Development & Source-Isolation Policy
 
 This library is an independent implementation of the *public interface* of the
-GNU Multiple Precision Arithmetic Library (GMP). It is licensed MIT OR
-Apache-2.0 and must remain free of GMP-derived code.
+GNU Multiple Precision Arithmetic Library (GMP), licensed MIT OR Apache-2.0.
+
+> **Note on AI-assisted development:** This codebase was developed with heavy
+> assistance from AI coding agents operating under the source-isolation rules
+> below (no direct inspection of GMP source code, headers, tests, or tuning
+> tables).
 
 ## Rules
 
