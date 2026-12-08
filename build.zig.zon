@@ -1,0 +1,16 @@
+.{
+    .name = .lump,
+    .version = "0.1.0",
+    .fingerprint = 0x82d859ca1080695a,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "include",
+        "README.md",
+        "CLEANROOM.md",
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+    },
+}

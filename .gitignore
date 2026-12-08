@@ -1,0 +1,24 @@
+# build outputs
+/build/
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.gcda
+*.gcno
+# editors / os
+*~
+.*.swp
+.DS_Store
+# secrets / runtime
+.env
+*.env
+*.db
+*.sqlite*
+data/
+uploads/
+# caches
+.zig-cache/
+zig-out/
+.cache/
