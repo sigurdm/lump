@@ -116,13 +116,14 @@ pub fn extendedGcd(
 }
 
 /// Multi-limb extended GCD returning the cofactor of the second operand `vp` (`t * vp == g mod up`).
+/// Does not clobber `up` or `vp`.
 pub fn extendedGcdSecondCofactor(
     allocator: memory.Allocator,
     gp: [*]Limb,
     tp: [*]Limb,
     tn_out: *Size,
-    up: []Limb,
-    vp: []Limb,
+    up: []const Limb,
+    vp: []const Limb,
 ) memory.Allocator.Error!usize {
     return gcd_fast.extendedGcdSecondCofactor(allocator, gp, tp, tn_out, up, vp);
 }

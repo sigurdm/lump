@@ -114,6 +114,35 @@ int main(void) {
            mpf_eq(a, b, 100), mpf_eq(a, c, 20),
            mpf_eq(a, d, big_bits), mpf_eq(a, b, big_bits));
 
+    /* mpf_eq exact leading-bit semantics across carry/borrow boundaries and nbits=0 */
+    {
+        mpf_set_d(a, 1.5);
+        mpf_set_d(b, 1.5 - ldexp(1.0, -8));
+        mpf_set_d(c, 1.5 + ldexp(1.0, -8));
+        mpf_set_d(d, 2.0);
+        printf("eq_bits=%d:%d:%d:%d:%d:%d\n",
+               mpf_eq(a, b, 1), mpf_eq(a, b, 2), mpf_eq(a, b, 8),
+               mpf_eq(a, c, 8), mpf_eq(a, c, 9), mpf_eq(a, d, 1));
+    }
+
+    /* mpf_get_str base validation: [-1..1] -> 10, [-36..-2] & [2..62] valid, outside -> NULL */
+    {
+        const int test_bases[] = { INT_MIN, -62, -37, -36, -16, -2, -1, 0, 1, 2, 10, 36, 62, 63, INT_MAX };
+        mpf_set_d(a, 1234.5);
+        for (size_t i = 0; i < sizeof(test_bases) / sizeof(test_bases[0]); i++) {
+            char buf[64];
+            memset(buf, 'X', sizeof(buf));
+            buf[sizeof(buf) - 1] = '\0';
+            mp_exp_t ex = 777;
+            char *res = mpf_get_str(buf, &ex, test_bases[i], 6, a);
+            if (res == NULL) {
+                printf("gstr_b[%d]=NULL:ex=%ld:b0=%c\n", test_bases[i], (long)ex, buf[0]);
+            } else {
+                printf("gstr_b[%d]=%s:ex=%ld\n", test_bases[i], res, (long)ex);
+            }
+        }
+    }
+
     /* Zero mantissa with huge exponent returns 0 (zero) */
     int rc_zexp = mpf_set_str(d, "0e999999999999999999999999", 10);
     printf("zero_huge_exp=%d:%.1f\n", rc_zexp, mpf_get_d(d));

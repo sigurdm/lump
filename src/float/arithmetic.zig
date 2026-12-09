@@ -94,9 +94,9 @@ fn addSigned(allocator: Allocator, rop: *MpfStruct, op1: *const MpfStruct, neg1:
     }
 
     const p_need = core.allocationCount(rop) + 2;
-    const ediff: i64 = @as(i64, a_exp) - @as(i64, b_exp);
+    const ediff: i128 = @as(i128, a_exp) - @as(i128, b_exp);
 
-    if (ediff > @as(i64, @intCast(p_need + a_limbs.len))) {
+    if (ediff > @as(i128, @intCast(p_need + a_limbs.len))) {
         core.setNormalizedLimbs(rop, a_limbs, a_exp, a_neg);
         return;
     }
@@ -107,11 +107,11 @@ fn addSigned(allocator: Allocator, rop: *MpfStruct, op1: *const MpfStruct, neg1:
     else
         @max(p_need, a_limbs.len);
 
-    const a_low_exp = @as(i64, a_exp) - @as(i64, @intCast(a_limbs.len));
-    const b_low_exp = @as(i64, b_exp) - @as(i64, @intCast(b_limbs.len));
+    const a_low_exp = @as(i128, a_exp) - @as(i128, @intCast(a_limbs.len));
+    const b_low_exp = @as(i128, b_exp) - @as(i128, @intCast(b_limbs.len));
     const min_low = @min(a_low_exp, b_low_exp);
-    const floor_exp = @max(min_low, @as(i64, a_exp) - @as(i64, @intCast(max_span)));
-    const span: usize = @intCast(@as(i64, a_exp) - floor_exp);
+    const floor_exp = @max(min_low, @as(i128, a_exp) - @as(i128, @intCast(max_span)));
+    const span: usize = @intCast(@as(i128, a_exp) - floor_exp);
 
     var scratch = memory.ScratchBuffer(128).init(allocator);
     defer scratch.deinit();
@@ -738,28 +738,48 @@ pub fn compareI64(op1: *const MpfStruct, op2: i64) c_int {
     return compare(op1, &f2);
 }
 
-/// Approximate bit-equality (`mpf_eq`): returns `true` iff `op1` and `op2` share sign and
-/// binade (`bitLen(op1) == bitLen(op2)`) and differ by less than `2^(bitLen(op1) - nbits)`
-/// (i.e. `bitLen(op1) - bitLen(|op1 - op2|) >= nbits`).
+inline fn alignedTopLimb(limbs: []const Limb, lz: u6, idx_from_top: usize) Limb {
+    if (idx_from_top >= limbs.len) return 0;
+    const cur = limbs[limbs.len - 1 - idx_from_top];
+    if (lz == 0) return cur;
+    const next: Limb = if (idx_from_top + 1 < limbs.len) limbs[limbs.len - 2 - idx_from_top] else 0;
+    return (cur << lz) | (next >> @intCast(64 - @as(u7, lz)));
+}
+
+/// Top-bit equality (`mpf_eq`): returns `true` iff `op1` and `op2` have identical sign,
+/// identical MSB position (`bitLength`), and identical leading `nbits` significant bits.
 pub fn approxEqual(allocator: Allocator, op1: *const MpfStruct, op2: *const MpfStruct, nbits: usize) Allocator.Error!bool {
+    _ = allocator;
     const s1 = sign(op1);
     const s2 = sign(op2);
     if (s1 != s2) return false;
     if (s1 == 0) return true;
-    if (nbits == 0) return true;
 
     const bl1 = core.bitLength(op1);
     const bl2 = core.bitLength(op2);
     if (bl1 != bl2) return false;
+    if (nbits == 0) return true;
 
-    var diff: MpfStruct = undefined;
-    try init_set.initPrecision(allocator, &diff, @max(init_set.getPrecision(op1), init_set.getPrecision(op2)) + 64);
-    defer init_set.clear(allocator, &diff);
-    try sub(allocator, &diff, op1, op2);
-    if (diff._mp_size == 0) return true;
+    const a = core.limbsConst(op1);
+    const b = core.limbsConst(op2);
+    const lz_a: u6 = @intCast(@clz(a[a.len - 1]));
+    const lz_b: u6 = @intCast(@clz(b[b.len - 1]));
+    const max_words = @max(a.len, b.len);
 
-    const bl_diff = core.bitLength(&diff);
-    return (@as(i128, bl1) - @as(i128, bl_diff)) >= @as(i128, nbits);
+    var rem = nbits;
+    var k: usize = 0;
+    while (rem > 0 and k < max_words) : (k += 1) {
+        const wa = alignedTopLimb(a, lz_a, k);
+        const wb = alignedTopLimb(b, lz_b, k);
+        if (rem >= 64) {
+            if (wa != wb) return false;
+            rem -= 64;
+        } else {
+            const sh: u6 = @intCast(64 - rem);
+            return (wa >> sh) == (wb >> sh);
+        }
+    }
+    return true;
 }
 
 /// Relative difference `rop = |op1 - op2| / |op1|` (`mpf_reldiff`), or `1` if `op1 == 0 != op2`.
@@ -937,9 +957,9 @@ pub fn random2(allocator: Allocator, rop: *MpfStruct, max_size: Size, exp_lim: E
 
     var e: Exp = 0;
     if (exp_lim > 0) {
-        const span: u64 = @intCast(exp_lim);
-        const r: i64 = @intCast(nextRand64() % (2 * span + 1));
-        e = @intCast(r - @as(i64, exp_lim));
+        const span: u128 = @intCast(exp_lim);
+        const r: i128 = @intCast(@as(u128, nextRand64()) % (2 * span + 1));
+        e = @intCast(r - @as(i128, exp_lim));
     }
     core.setNormalizedLimbs(rop, buf, e, is_neg);
 }
@@ -1154,6 +1174,13 @@ test "mpf _mp_prec stored limb invariant" {
 test "mpf divQuotientApprox and sqrtApproxNormalized accuracy across precisions and extremes" {
     const allocator = std.testing.allocator;
     const precs = [_]usize{ 64, 192, 256, 512, 4096 };
+    var rd: MpfStruct = undefined;
+    var tol: MpfStruct = undefined;
+    try init_set.initPrecision(allocator, &rd, 128);
+    defer init_set.clear(allocator, &rd);
+    try init_set.initPrecision(allocator, &tol, 128);
+    defer init_set.clear(allocator, &tol);
+
     for (precs) |bits| {
         var a: MpfStruct = undefined;
         var b: MpfStruct = undefined;
@@ -1168,12 +1195,16 @@ test "mpf divQuotientApprox and sqrtApproxNormalized accuracy across precisions 
         try init_set.initPrecision(allocator, &check, bits);
         defer init_set.clear(allocator, &check);
 
+        init_set.setU64(&tol, 1);
+        try div2Exp(allocator, &tol, &tol, bits - 2);
+
         // 1. a < b (zero top quotient limb) and a > b via random2 + div + mul roundtrip
         try random2(allocator, &a, @intCast(bits / 64 + 1), 3);
         try random2(allocator, &b, @intCast(bits / 64 + 1), 5);
         try div(allocator, &q, &a, &b);
         try mul(allocator, &check, &q, &b);
-        try std.testing.expect(try approxEqual(allocator, &check, &a, bits - 2));
+        try relativeDifference(allocator, &rd, &check, &a);
+        try std.testing.expect(compare(&rd, &tol) < 0);
 
         // 2. Adversarial divisor near top-limb equality (exercises truncated-divisor carry/addback)
         const bn: usize = @min(@as(usize, @intCast(b._mp_prec)), 6);
@@ -1189,7 +1220,8 @@ test "mpf divQuotientApprox and sqrtApproxNormalized accuracy across precisions 
             a._mp_exp = 1;
             try div(allocator, &q, &a, &b);
             try mul(allocator, &check, &q, &b);
-            try std.testing.expect(try approxEqual(allocator, &check, &a, bits - 2));
+            try relativeDifference(allocator, &rd, &check, &a);
+            try std.testing.expect(compare(&rd, &tol) < 0);
         }
 
         // 3. sqrt + square roundtrip
@@ -1197,6 +1229,47 @@ test "mpf divQuotientApprox and sqrtApproxNormalized accuracy across precisions 
         if (a._mp_size < 0) a._mp_size = -a._mp_size;
         try sqrt(allocator, &q, &a);
         try mul(allocator, &check, &q, &q);
-        try std.testing.expect(try approxEqual(allocator, &check, &a, bits - 2));
+        try relativeDifference(allocator, &rd, &check, &a);
+        try std.testing.expect(compare(&rd, &tol) < 0);
     }
+}
+
+test "mpf approxEqual exact top-bit semantics and extreme-exponent overflow safety" {
+    const allocator = std.testing.allocator;
+    var a: MpfStruct = undefined;
+    var b: MpfStruct = undefined;
+    try init_set.initPrecision(allocator, &a, 256);
+    defer init_set.clear(allocator, &a);
+    try init_set.initPrecision(allocator, &b, 256);
+    defer init_set.clear(allocator, &b);
+
+    // 1.5 = 1.10000000_2 vs 1.5 - 2^-8 = 1.01111111_2: differ at bit 2!
+    init_set.setFloat64(&a, 1.5);
+    init_set.setFloat64(&b, 1.5 - std.math.ldexp(@as(f64, 1.0), -8));
+    try std.testing.expect(try approxEqual(allocator, &a, &b, 0));
+    try std.testing.expect(try approxEqual(allocator, &a, &b, 1));
+    try std.testing.expect(!(try approxEqual(allocator, &a, &b, 2)));
+    try std.testing.expect(!(try approxEqual(allocator, &a, &b, 8)));
+
+    // 1.5 vs 1.5 + 2^-8 = 1.100000001_2: agree on top 8 bits, differ at bit 9.
+    init_set.setFloat64(&b, 1.5 + std.math.ldexp(@as(f64, 1.0), -8));
+    try std.testing.expect(try approxEqual(allocator, &a, &b, 8));
+    try std.testing.expect(!(try approxEqual(allocator, &a, &b, 9)));
+
+    // Different bit lengths (1.0 vs 2.0) must return false even for nbits == 0.
+    init_set.setFloat64(&a, 1.0);
+    init_set.setFloat64(&b, 2.0);
+    try std.testing.expect(!(try approxEqual(allocator, &a, &b, 0)));
+
+    // Extreme-exponent addSigned and approxEqual must not overflow i64 exponent arithmetic.
+    const limb1 = [_]Limb{1};
+    const hi_f = MpfStruct{ ._mp_prec = 2, ._mp_size = 1, ._mp_exp = std.math.maxInt(types.Exponent), ._mp_d = @constCast(&limb1) };
+    const lo_f = MpfStruct{ ._mp_prec = 2, ._mp_size = 1, ._mp_exp = std.math.minInt(types.Exponent), ._mp_d = @constCast(&limb1) };
+    try std.testing.expect(!(try approxEqual(allocator, &hi_f, &lo_f, 1)));
+    try std.testing.expect(try approxEqual(allocator, &hi_f, &hi_f, 64));
+    try add(allocator, &a, &hi_f, &lo_f);
+    try std.testing.expectEqual(std.math.maxInt(types.Exponent), a._mp_exp);
+
+    // random2 with huge exp_lim (> maxInt(i64)/2) must not overflow.
+    try random2(allocator, &b, 2, std.math.maxInt(types.Exponent));
 }

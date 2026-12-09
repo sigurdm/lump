@@ -171,6 +171,31 @@ int main(void) {
         else putchar('\n');
     }
 
+    /* Regression: 2-limb extendedGcdFast/mpz_invert u128 quotient overestimate near 2^128 - 1 */
+    {
+        const char *u128_pairs[][2] = {
+            {"ffffffffffffffffffffffffffffff61", "333333333fffffffffffffffffffffff"},
+            {"ffffffffffffffffffffffffffffffff", "333333333fffffffffffffffffffffff"},
+            {"fffffffffffffffffffffffffffffffe", "555555555ffffffffffffffffffffffd"},
+            {"ffffffffffffffffffffffffffffffff", "7ffffffffffffffffffffffffffffffb"},
+        };
+        for (size_t i = 0; i < sizeof(u128_pairs) / sizeof(u128_pairs[0]); i++) {
+            mpz_set_str(a, u128_pairs[i][0], 16);
+            mpz_set_str(b, u128_pairs[i][1], 16);
+            mpz_gcdext(g, s, t, a, b);
+            printf("ge128[%zu]:", i);
+            print_z("g", g);
+            print_z("s", s);
+            print_z("t", t);
+            int inv1 = mpz_invert(r, b, a);
+            printf("inv128_a[%zu]=%d ", i, inv1);
+            if (inv1) print_z("r", r); else putchar('\n');
+            int inv2 = mpz_invert(r, a, b);
+            printf("inv128_b[%zu]=%d ", i, inv2);
+            if (inv2) print_z("r", r); else putchar('\n');
+        }
+    }
+
     /* 5. jacobi, legendre, kronecker*, remove */
     for (int iter = 0; iter < 80; iter++) {
         rand_mpz(a, 4, 1);

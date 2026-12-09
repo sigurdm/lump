@@ -408,22 +408,17 @@ pub fn divQuotientNormalizedApprox(qp: []Limb, u: []Limb, d: []const Limb) void 
         } else {
             const qr = div3By2(uj2, uj1, uj0, d1, d0, inv2);
             qhat = qr.q;
-            if (sub_n > 2) {
-                const br = mul.subMulLimb(u[u_off .. hi - 2], d_sub[0 .. sub_n - 2], qhat);
-                const s0 = @subWithOverflow(qr.r0, br);
-                const s1 = @subWithOverflow(qr.r1, @as(Limb, s0[1]));
-                u[hi - 2] = s0[0];
-                u[hi - 1] = s1[0];
-                u[hi] = 0;
-                if (s1[1] != 0) {
-                    @branchHint(.unlikely);
-                    qhat -= 1;
-                    _ = add_sub.addEqual(u[u_off..hi], u[u_off..hi], d_sub);
-                }
-            } else {
-                u[u_off] = qr.r0;
-                u[u_off + 1] = qr.r1;
-                u[hi] = 0;
+            std.debug.assert(sub_n >= 3);
+            const br = mul.subMulLimb(u[u_off .. hi - 2], d_sub[0 .. sub_n - 2], qhat);
+            const s0 = @subWithOverflow(qr.r0, br);
+            const s1 = @subWithOverflow(qr.r1, @as(Limb, s0[1]));
+            u[hi - 2] = s0[0];
+            u[hi - 1] = s1[0];
+            u[hi] = 0;
+            if (s1[1] != 0) {
+                @branchHint(.unlikely);
+                qhat -= 1;
+                _ = add_sub.addEqual(u[u_off..hi], u[u_off..hi], d_sub);
             }
         }
         qp[j] = qhat;

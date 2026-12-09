@@ -152,7 +152,7 @@ fn div3nBy2nWrapPreinv(
     // 2. Compute p_mod = (q * b) mod (B^W - 1) in [0, B^W - 2].
     try ssa.mulModBpowMinus1(allocator, p_mod, q, b);
 
-    // 3. Fold a[0..3*k] mod (B^W - 1) into diff[0..W] (strictly < B^W - 1).
+    // 3. Fold a[0..3*k] mod (B^W - 1) into diff[0..W] (<= B^W - 1).
     if (a.len <= W) {
         @memcpy(diff[0..a.len], a);
         if (a.len < W) @memset(diff[a.len..W], 0);

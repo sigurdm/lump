@@ -113,11 +113,11 @@ pub fn setNormalizedLimbs(rop: *MpfStruct, mag: []const Limb, exp_in: Exponent, 
 }
 
 /// Exact radix-2 position `floor(log2(|x|)) + 1` (`_mp_exp * 64 - clz(msw)`), or `0` for `x == 0`.
-pub fn bitLength(x: *const MpfStruct) i64 {
+pub fn bitLength(x: *const MpfStruct) i128 {
     const n = magnitudeLength(x);
     if (n == 0) return 0;
     const top = x._mp_d.?[n - 1];
-    return @as(i64, x._mp_exp) * 64 - @as(i64, @clz(top));
+    return @as(i128, x._mp_exp) * 64 - @as(i128, @clz(top));
 }
 
 /// Allocate an independent heap copy of `x` (caller must `init_set.clear(allocator, &tmp)`).

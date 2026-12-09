@@ -38,7 +38,7 @@ inline fn isDisjoint(rp: [*]const Limb, s1: [*]const Limb, n: usize) bool {
 
 /// Multi-limb addition: `rp[0..n] = s1[0..n] + s2[0..n]`, returning carry-out (0 or 1).
 /// Safe when `rp == s1`, `rp == s2`, `s1 == s2`, or `rp <= s1` / `rp <= s2` (because all
-/// 7 limbs of each chunk are loaded before writing); unsafe for `s1 < rp < s1 + n`.
+/// limbs of each chunk — 8 on AArch64, 7 otherwise — are loaded before writing); unsafe for `s1 < rp < s1 + n`.
 pub fn addEqual(rp: [*]Limb, s1: [*]const Limb, s2: [*]const Limb, n: usize) align(kernel_align) Limb {
     var carry: u1 = 0;
     var i: usize = 0;
@@ -363,7 +363,7 @@ noinline fn addmul4(
     init_c0: Limb,
     init_c1: Limb,
     init_c2: Limb,
-) [4]Limb {
+) align(kernel_align) [4]Limb {
     var c0: Limb = init_c0;
     var c1: Limb = init_c1;
     var c2: Limb = init_c2;
@@ -682,7 +682,7 @@ pub fn montgomeryReduce1(noalias res: [*]Limb, noalias t: [*]Limb, noalias m: [*
 
 /// Constant-time basecase Montgomery reduction (REDC_4 with 4-limb `addmul4` + deferred carry accumulation).
 /// Zero secret-dependent branches; clobbers `t[0..2*n]`.
-pub fn montgomeryReduce1ConstantTime(noalias res: [*]Limb, noalias t: [*]Limb, noalias m: [*]const Limb, n: usize, m_inv: Limb) void {
+pub fn montgomeryReduce1ConstantTime(noalias res: [*]Limb, noalias t: [*]Limb, noalias m: [*]const Limb, n: usize, m_inv: Limb) align(kernel_align) void {
     var i: usize = 0;
     if (n >= 4) {
         const m03: u256 = @bitCast([4]Limb{ m[0], m[1], m[2], m[3] });
@@ -725,7 +725,7 @@ pub fn montgomeryReduce1ConstantTime(noalias res: [*]Limb, noalias t: [*]Limb, n
 
 /// Out-of-line register-resident 2x4 block squaring (`n == 8`, 512-bit ECC) placed after
 /// hot kernels so `squareBasecase` keeps a minimal prologue and earlier loop alignments stay intact.
-noinline fn squareBasecase8(noalias rp: [*]Limb, noalias s1: [*]const Limb) void {
+noinline fn squareBasecase8(noalias rp: [*]Limb, noalias s1: [*]const Limb) align(kernel_align) void {
     const lo_arr: [8]Limb = @bitCast(sqr4Val(s1[0], s1[1], s1[2], s1[3]));
     const hi_arr: [8]Limb = @bitCast(sqr4Val(s1[4], s1[5], s1[6], s1[7]));
     const cross: u512 = mul4Val(s1[0], s1[1], s1[2], s1[3], s1[4], s1[5], s1[6], s1[7]);

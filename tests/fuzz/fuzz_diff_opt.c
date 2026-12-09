@@ -434,14 +434,14 @@ static void run_prime_checks(uint64_t *rng, size_t cases, int heavy) {
                i, is_p, prc, (unsigned long long)d.h1, (unsigned long long)d.h2);
     }
 
-    /* mont_redc_n_min (>= 96 limbs): Mersenne prime M_9689 = 2^9689 - 1 */
+    /* mont_redc_n_min (>= 120 limbs): Mersenne prime M_9689 = 2^9689 - 1 */
     mpz_set_ui(a, 1);
     mpz_mul_2exp(a, a, 9689);
     mpz_sub_ui(a, a, 1);
     printf("prime_m9689=%d\n", mpz_probab_prime_p(a, 25) > 0);
 
     for (size_t i = 0; i < 8; i++) {
-        size_t nl = 96 + (i % 9);
+        size_t nl = 120 + (i % 9);
         fill_adv_z(rng, a, nl, 0, 1);
         mpz_setbit(a, 0);
         printf("prime_redcn[%zu]=%d\n", i, mpz_probab_prime_p(a, 25) > 0);
@@ -465,16 +465,16 @@ static void run_prime_checks(uint64_t *rng, size_t cases, int heavy) {
 }
 
 static void run_muldiv_checks(uint64_t *rng, size_t cases, int heavy) {
-    static const size_t dn_shapes[] = { 1, 2, 48, 127, 128, 129, 180, 240 };
+    static const size_t dn_shapes[] = { 1, 2, 8, 48, 95, 96, 97, 128, 180, 240 };
     static const size_t dex_shapes[] = { 1, 2, 12, 23, 24, 47, 48, 49, 96, 180 };
 
     mpz_t a, b, p, sq, q, r, d, prod, r_ip, chk;
     mpz_inits(a, b, p, sq, q, r, d, prod, r_ip, chk, NULL);
 
-    /* Balanced & unbalanced multiplication tiers (Toom-22/32/42/33/44/6h) and sqr_karatsuba_min=66 */
+    /* Balanced & unbalanced multiplication tiers (incl. n=8 squareBasecase8, Toom-22/32/42/33/44/6h) */
     for (size_t i = 0; i < cases; i++) {
         size_t n1 = 0, n2 = 0;
-        switch (i % 7) {
+        switch (i % 8) {
             case 0:
                 n1 = 30 + (size_t)(splitmix64(rng) % 36);
                 n2 = 30 + (size_t)(splitmix64(rng) % 36);
@@ -499,6 +499,11 @@ static void run_muldiv_checks(uint64_t *rng, size_t cases, int heavy) {
                 n1 = 383 + (size_t)(splitmix64(rng) % 48);
                 n2 = 383 + (size_t)(splitmix64(rng) % 48);
                 break;
+            case 6:
+                /* Specialized basecase squaring/multiplication sizes (n=4, 8, 12, 16) */
+                n1 = 4 + 4 * (size_t)(splitmix64(rng) % 4);
+                n2 = 4 + 4 * (size_t)(splitmix64(rng) % 4);
+                break;
             default:
                 /* Toom-6h tier (mul_toom6_min=768, sqr_toom6_min=768) */
                 n1 = 768 + (size_t)(splitmix64(rng) % 128);
@@ -517,7 +522,7 @@ static void run_muldiv_checks(uint64_t *rng, size_t cases, int heavy) {
                i, (unsigned long long)dig.h1, (unsigned long long)dig.h2);
     }
 
-    /* SSA FFT squaring (>= 1408) & multiplication (>= 1536) + multi-block Barrett division (>= 768) */
+    /* SSA FFT squaring (>= 1408) & multiplication (>= 1792) + multi-block Barrett division (>= 768) */
     size_t fft_trials = heavy ? 24 : 6;
     for (size_t i = 0; i < fft_trials; i++) {
         size_t ns = (i & 1) ? (2048 + (size_t)(splitmix64(rng) % 153))
@@ -526,9 +531,9 @@ static void run_muldiv_checks(uint64_t *rng, size_t cases, int heavy) {
         mpz_mul(sq, a, a);
 
         size_t nm1 = (i & 1) ? (3072 + (size_t)(splitmix64(rng) % 229))
-                             : (1536 + (size_t)(splitmix64(rng) % 128));
+                             : (1792 + (size_t)(splitmix64(rng) % 128));
         size_t nm2 = (i & 1) ? (3072 + (size_t)(splitmix64(rng) % 229))
-                             : (1536 + (size_t)(splitmix64(rng) % 128));
+                             : (1792 + (size_t)(splitmix64(rng) % 128));
         fill_adv_z(rng, a, nm1, 1, 1);
         fill_adv_z(rng, b, nm2, 1, 1);
         mpz_mul(p, a, b);
@@ -631,7 +636,7 @@ static void run_muldiv_checks(uint64_t *rng, size_t cases, int heavy) {
 }
 
 static void run_powm_checks(uint64_t *rng, size_t cases, int heavy) {
-    static const size_t redcn_sizes[] = { 95, 96, 97, 120 };
+    static const size_t redcn_sizes[] = { 119, 120, 121, 144 };
 
     mpz_t base, exp, mod, r1, r2, g;
     mpz_inits(base, exp, mod, r1, r2, g, NULL);
@@ -955,6 +960,123 @@ static void run_inpstr_checks(uint64_t *rng, size_t cases) {
     mpz_clear(z);
 }
 
+static void run_invert_and_mpf_checks(uint64_t *rng, size_t cases, int heavy) {
+    /* 1. Direct mpz_invert & mpz_gcdext differential checks (2-limb full-128-bit boundaries + Lehmer + HGCD) */
+    static const size_t inv_sizes[] = { 1, 2, 3, 4, 16, 40, 160, 210 };
+    mpz_t a, b, inv, g, s, t, chk;
+    mpz_inits(a, b, inv, g, s, t, chk, NULL);
+
+    for (size_t i = 0; i < cases; i++) {
+        if ((i & 3) == 0) {
+            /* Full-128-bit top-heavy pairs stressing q_est*v_cur near 2^128 */
+            mp_limb_t ul[2] = {
+                ~(mp_limb_t)0 - (mp_limb_t)(splitmix64(rng) & 0x3ff),
+                ~(mp_limb_t)0
+            };
+            mp_limb_t vl[2] = {
+                ~(mp_limb_t)0 - (mp_limb_t)(splitmix64(rng) & 0x3ff),
+                (mp_limb_t)(0x3333333330000000ULL + (splitmix64(rng) & 0x5fffffffULL))
+            };
+            mpz_import(a, 2, -1, sizeof(mp_limb_t), 0, 0, ul);
+            mpz_import(b, 2, -1, sizeof(mp_limb_t), 0, 0, vl);
+        } else {
+            size_t na = inv_sizes[splitmix64(rng) % (sizeof(inv_sizes) / sizeof(inv_sizes[0]))];
+            size_t nb = inv_sizes[splitmix64(rng) % (sizeof(inv_sizes) / sizeof(inv_sizes[0]))];
+            fill_adv_z(rng, a, na, 1, 1);
+            fill_adv_z(rng, b, nb, 1, 1);
+        }
+
+        int ok = mpz_invert(inv, a, b);
+        mpz_gcdext(g, s, t, a, b);
+        Digest128 dig = d128_init();
+        d128_u64(&dig, (uint64_t)(ok != 0));
+        if (ok) {
+            d128_z(&dig, inv);
+            mpz_mul(chk, a, inv);
+            mpz_mod(chk, chk, b);
+            assert(mpz_cmp_ui(chk, 1) == 0 || (mpz_cmpabs_ui(b, 1) == 0 && mpz_sgn(chk) == 0));
+        }
+        d128_z(&dig, g);
+        d128_z(&dig, s);
+        d128_z(&dig, t);
+        printf("inv[%zu]:ok=%d:h=%016llx%016llx\n",
+               i, ok != 0, (unsigned long long)dig.h1, (unsigned long long)dig.h2);
+    }
+
+    /* 2. mpf_div, mpf_sqrt, mpf_eq, mpf_get_str across precisions 64..4096 */
+    static const mp_bitcnt_t precs_std[] = { 64, 256, 512, 1024, 4096 };
+    static const int str_bases[] = { -62, -37, -36, -16, -1, 0, 1, 2, 10, 16, 36, 62, 63 };
+    mpf_t fa, fb, fq, fs, fchk, frd, ftol;
+    mpf_inits(fa, fb, fq, fs, fchk, frd, ftol, NULL);
+
+    size_t mpf_trials = heavy ? (cases / 2 + 20) : (cases / 4 + 10);
+    for (size_t i = 0; i < mpf_trials; i++) {
+        mp_bitcnt_t prec = precs_std[i % (sizeof(precs_std) / sizeof(precs_std[0]))];
+        size_t nl = (size_t)(prec / 64);
+        mpf_set_prec(fa, prec);
+        mpf_set_prec(fb, prec);
+        mpf_set_prec(fq, prec);
+        mpf_set_prec(fs, prec);
+        mpf_set_prec(fchk, prec);
+        mpf_set_prec(frd, 128);
+        mpf_set_prec(ftol, 128);
+
+        fill_adv_z(rng, a, nl, 1, 1);
+        fill_adv_z(rng, b, nl, 1, 1);
+        if (mpz_sgn(a) == 0) mpz_set_ui(a, 1);
+        if (mpz_sgn(b) == 0) mpz_set_ui(b, 1);
+        mpf_set_z(fa, a);
+        mpf_set_z(fb, b);
+
+        /* Tolerance = 2^-(prec - 4) for mpf_div & mpf_sqrt roundtrip checks */
+        mpf_set_ui(ftol, 1);
+        mpf_div_2exp(ftol, ftol, prec - 4);
+
+        mpf_div(fq, fa, fb);
+        mpf_mul(fchk, fq, fb);
+        mpf_reldiff(frd, fchk, fa);
+        int div_ok = (mpf_cmp(frd, ftol) < 0);
+        assert(div_ok);
+
+        mpf_abs(fchk, fa);
+        mpf_sqrt(fs, fchk);
+        mpf_mul(fq, fs, fs);
+        mpf_reldiff(frd, fq, fchk);
+        int sqrt_ok = (mpf_cmp(frd, ftol) < 0);
+        assert(sqrt_ok);
+
+        /* Exact mpf_eq differential check across bit positions */
+        mpf_set(fq, fa);
+        mp_bitcnt_t tweak_bit = (mp_bitcnt_t)(splitmix64(rng) % prec);
+        mpf_set_ui(fs, 1);
+        mpf_mul_2exp(fs, fs, tweak_bit);
+        if (splitmix64(rng) & 1) mpf_add(fq, fq, fs); else mpf_sub(fq, fq, fs);
+        mp_bitcnt_t eq_bits = (mp_bitcnt_t)(1 + (splitmix64(rng) % (prec + 8)));
+        int eq_res = mpf_eq(fa, fq, eq_bits) != 0;
+
+        /* Exact mpf_get_str differential check across valid & invalid bases */
+        int base = str_bases[i % (sizeof(str_bases) / sizeof(str_bases[0]))];
+        size_t nd = (i & 1) ? (size_t)(1 + (splitmix64(rng) % 24)) : 0;
+        mp_exp_t ex = 777;
+        char *gs = mpf_get_str(NULL, &ex, base, nd, fa);
+        Digest128 dig = d128_init();
+        d128_u64(&dig, (uint64_t)div_ok);
+        d128_u64(&dig, (uint64_t)sqrt_ok);
+        d128_u64(&dig, (uint64_t)eq_res);
+        d128_u64(&dig, (uint64_t)(gs != NULL));
+        d128_u64(&dig, (uint64_t)ex);
+        if (gs != NULL) {
+            d128_bytes(&dig, (const unsigned char *)gs, strlen(gs));
+            free_gmp_str(gs);
+        }
+        printf("mpf[%zu]:p=%lu:b=%d:h=%016llx%016llx\n",
+               i, (unsigned long)prec, base, (unsigned long long)dig.h1, (unsigned long long)dig.h2);
+    }
+
+    mpf_clears(fa, fb, fq, fs, fchk, frd, ftol, NULL);
+    mpz_clears(a, b, inv, g, s, t, chk, NULL);
+}
+
 int main(int argc, char **argv) {
     size_t cases = 100;
     uint64_t seed = 20261205ULL;
@@ -985,6 +1107,7 @@ int main(int argc, char **argv) {
     run_comb_checks(&rng, cases, heavy);
     run_divrem2_checks(&rng, cases);
     run_inpstr_checks(&rng, cases);
+    run_invert_and_mpf_checks(&rng, cases, heavy);
 
     return 0;
 }

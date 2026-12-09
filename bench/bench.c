@@ -208,8 +208,9 @@ static double bench_gcd(size_t n, int ext, int iters) {
     n *= LIMB_SCALE;
     mp_limb_t *u0 = malloc(n * sizeof(mp_limb_t));
     mp_limb_t *v0 = malloc(n * sizeof(mp_limb_t));
-    mp_limb_t *uw = malloc(n * sizeof(mp_limb_t));
-    mp_limb_t *vw = malloc(n * sizeof(mp_limb_t));
+    /* mpn_gcdext requires room for un + 1 and vn + 1 limbs in up/vp. */
+    mp_limb_t *uw = malloc((n + 1) * sizeof(mp_limb_t));
+    mp_limb_t *vw = malloc((n + 1) * sizeof(mp_limb_t));
     mp_limb_t *g = malloc(n * sizeof(mp_limb_t));
     mp_limb_t *s = malloc((n + 4) * sizeof(mp_limb_t));
     fill_limbs(u0, n);
@@ -221,6 +222,8 @@ static double bench_gcd(size_t n, int ext, int iters) {
     for (int i = 0; i < iters; i++) {
         memcpy(uw, u0, n * sizeof(mp_limb_t));
         memcpy(vw, v0, n * sizeof(mp_limb_t));
+        uw[n] = 0;
+        vw[n] = 0;
         uw[0] ^= (mp_limb_t)(i * 2);
         if (ext) {
             mp_size_t sn = 0;
@@ -519,10 +522,18 @@ static double bench_mpq(int is_mul, size_t limbs, int iters) {
     mpq_canonicalize(a);
     mpq_canonicalize(b);
 
+    /* Adding den to num preserves gcd(num, den) == 1 so `a` stays canonical every iteration. */
+    mpz_t a_num_init;
+    mpz_init_set(a_num_init, mpq_numref(a));
+
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int i = 0; i < iters; i++) {
-        mpz_add_ui(mpq_numref(a), mpq_numref(a), 1UL);
+        if ((i & 63) == 0) {
+            mpz_set(mpq_numref(a), a_num_init);
+        } else {
+            mpz_add(mpq_numref(a), mpq_numref(a), mpq_denref(a));
+        }
         if (is_mul) {
             mpq_mul(r, a, b);
         } else {
@@ -531,6 +542,7 @@ static double bench_mpq(int is_mul, size_t limbs, int iters) {
         sink ^= mpz_get_ui(mpq_numref(r));
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
+    mpz_clear(a_num_init);
     mpq_clears(a, b, r, NULL);
     return elapsed_us(t0, t1) / (double)iters;
 }

@@ -881,7 +881,7 @@ fn rootImpl(allocator: Allocator, root_out: *MpzStruct, rem_out: ?*MpzStruct, op
     const r_exp: usize = exp_u % n_usize;
     const target_bits: usize = q_exp + 1;
     // When remainder is not requested (`mpz_root`), append `guard_bits = 16` fractional bits
-    // to the precision-doubling target (solving (u * 2^(n*16))^(1/n)). With error < 2 ULP,
+    // to the precision-doubling target (solving (u * 2^(n*16))^(1/n)). With error < 3 ULP,
     // any fractional part in [4, 0xFFFB] proves floor(u^(1/n)) exact and non-power with zero x^n check!
     const guard_bits: usize = if (rem_out == null and target_bits >= 64 and n <= 16) 16 else 0;
     const work_target: usize = target_bits + guard_bits;
@@ -1084,7 +1084,7 @@ fn rootImpl(allocator: Allocator, root_out: *MpzStruct, rem_out: ?*MpzStruct, op
         const frac: Limb = if (xl.len > 0) (xl[0] & 0xFFFF) else 0;
         try div.divTruncating2Exp(allocator, &x, &x, guard_bits);
         if (frac >= 4 and frac <= 0xFFFB) {
-            // Strictly away from integer boundary (|y - 2^16*u^(1/n)| < 2): floor is exact & non-power.
+            // Strictly away from integer boundary (|y - 2^16*u^(1/n)| < 3): floor is exact & non-power.
             try init_set.set(allocator, root_out, &x);
             if (neg and root_out._mp_size > 0) root_out._mp_size = -root_out._mp_size;
             return false;

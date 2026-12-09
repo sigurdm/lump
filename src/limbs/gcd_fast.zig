@@ -333,10 +333,11 @@ fn lehmerMatrix128Impl(
                             const v_32: u64 = @truncate(v_cur >> rsh);
                             const u_64: u64 = @truncate(u_cur >> rsh);
                             var q_est: u64 = u_64 / v_32;
-                            var prod: u128 = @as(u128, q_est) * v_cur;
-                            if (prod > u_cur) {
+                            const m = @mulWithOverflow(@as(u128, q_est), v_cur);
+                            var prod: u128 = m[0];
+                            if (m[1] != 0 or prod > u_cur) {
                                 q_est -= 1;
-                                prod -= v_cur;
+                                prod -%= v_cur;
                             }
                             q = q_est;
                             r = u_cur - prod;
@@ -1263,6 +1264,10 @@ pub fn gcdFast(allocator: memory.Allocator, gp: [*]Limb, xp: []Limb, yp: []Limb)
                     const rv = try adjustWithLowHalf(allocator, rv_tmp, p, hi_v[0..hi_lens.v_len], mat.m[1][0], u[0..p], mat.m[1][1], v[0..p], mp1, mp2, lo_tmp);
                     const max_new = @max(ru.len, rv.len);
                     if (max_new < u.len or (max_new == u.len and cmpMag(if (ru.len >= rv.len) ru_tmp[0..ru.len] else rv_tmp[0..rv.len], u) == .lt)) {
+                        if (ru.len == 0) {
+                            @memcpy(gp[0..rv.len], rv_tmp[0..rv.len]);
+                            return rv.len;
+                        }
                         @memcpy(u_buf[0..ru.len], ru_tmp[0..ru.len]);
                         if (rv.len == 0) {
                             @memcpy(gp[0..ru.len], u_buf[0..ru.len]);
@@ -1627,15 +1632,15 @@ pub fn extendedGcdFast(
 }
 
 /// Exact Half-GCD + Lehmer extended GCD returning the cofactor `t` of the SECOND operand `vp`
-/// (`t * vp == g (mod up)`, `|t| <= up`, `up.len >= vp.len >= 1`). Used by `mpz_invert` to compute
-/// `a^(-1) mod m` directly without back-solving `(g - m * s) / a`.
+/// (`t * vp == g (mod up)`, `|t| <= up`, `up.len >= vp.len >= 1`). Does not clobber `up` or `vp`.
+/// Used by `mpz_invert` to compute `a^(-1) mod m` directly without back-solving `(g - m * s) / a`.
 pub fn extendedGcdSecondCofactor(
     allocator: memory.Allocator,
     gp: [*]Limb,
     tp: [*]Limb,
     tn_out: *Size,
-    up: []Limb,
-    vp: []Limb,
+    up: []const Limb,
+    vp: []const Limb,
 ) memory.Allocator.Error!usize {
     return extendedGcdFastImpl(true, allocator, gp, tp, tn_out, up, vp);
 }
@@ -1646,8 +1651,8 @@ fn extendedGcdFastImpl(
     gp: [*]Limb,
     sp: [*]Limb,
     sn_out: *Size,
-    up: []Limb,
-    vp: []Limb,
+    up: []const Limb,
+    vp: []const Limb,
 ) memory.Allocator.Error!usize {
     const un = up.len;
     const vn = vp.len;
@@ -1760,10 +1765,13 @@ fn extendedGcdFastImpl(
                                 const v_32: u64 = @truncate(v_cur >> rsh);
                                 const u_64: u64 = @truncate(u_cur >> rsh);
                                 var q_est: u64 = u_64 / v_32;
-                                var prod: u128 = @as(u128, q_est) * v_cur;
-                                if (prod > u_cur) {
+                                // Unlike lehmerMatrix128Impl (u < 2^127), u_cur may reach 2^128 - 1 here,
+                                // so q_est == q_true + 1 can overflow u128; handle via @mulWithOverflow.
+                                const m = @mulWithOverflow(@as(u128, q_est), v_cur);
+                                var prod: u128 = m[0];
+                                if (m[1] != 0 or prod > u_cur) {
                                     q_est -= 1;
-                                    prod -= v_cur;
+                                    prod -%= v_cur;
                                 }
                                 q = q_est;
                                 r_val = u_cur - prod;
@@ -2498,5 +2506,87 @@ test "extendedGcdSecondCofactor satisfies t*v == g (mod u) across Lehmer and HGC
         // Check r == g (mod u_orig)
         const g_mod_len = if (g_len == un and cmpMag(g[0..g_len], u_orig) == .eq) 0 else g_len;
         try std.testing.expectEqualSlices(Limb, g[0..g_mod_len], rem[0..r_len]);
+    }
+}
+
+test "extendedGcdFast u128 quotient overestimate near 2^128 - 1 does not overflow" {
+    const alloc = std.testing.allocator;
+    // Exact counterexample where q_est = q_true + 1 makes q_est * v_cur >= 2^128.
+    const cases = [_]struct { u: [2]Limb, v: [2]Limb }{
+        .{
+            .u = .{ 0xFFFF_FFFF_FFFF_FF61, 0xFFFF_FFFF_FFFF_FFFF },
+            .v = .{ 0xFFFF_FFFF_FFFF_FFFF, 0x3333_3333_3FFF_FFFF },
+        },
+        .{
+            .u = .{ 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF },
+            .v = .{ 0xFFFF_FFFF_FFFF_FFFF, 0x3333_3333_3FFF_FFFF },
+        },
+        .{
+            .u = .{ 0xFFFF_FFFF_FFFF_FFFE, 0xFFFF_FFFF_FFFF_FFFF },
+            .v = .{ 0xFFFF_FFFF_FFFF_FFFD, 0x5555_5555_5FFF_FFFF },
+        },
+        .{
+            .u = .{ 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF },
+            .v = .{ 0xFFFF_FFFF_FFFF_FFFB, 0x7FFF_FFFF_FFFF_FFFF },
+        },
+    };
+    for (cases) |tc| {
+        const u_val: u128 = (@as(u128, tc.u[1]) << 64) | tc.u[0];
+        const v_val: u128 = (@as(u128, tc.v[1]) << 64) | tc.v[0];
+        // Reference Euclidean gcd in u128
+        var a = u_val;
+        var b = v_val;
+        while (b != 0) {
+            const r = a % b;
+            a = b;
+            b = r;
+        }
+        const expected_g = a;
+
+        var g: [2]Limb = undefined;
+        var s: [3]Limb = undefined;
+        var sn: Size = 0;
+        var u_buf = tc.u;
+        var v_buf = tc.v;
+        const g_len = try extendedGcdFast(alloc, &g, &s, &sn, &u_buf, &v_buf);
+        const got_g: u128 = switch (g_len) {
+            1 => g[0],
+            2 => (@as(u128, g[1]) << 64) | g[0],
+            else => unreachable,
+        };
+        try std.testing.expectEqual(expected_g, got_g);
+
+        // Verify Bezout: s * u == g (mod v)
+        const s_abs_len: usize = @intCast(if (sn < 0) -sn else sn);
+        const s_abs: u128 = switch (s_abs_len) {
+            0 => 0,
+            1 => s[0],
+            2 => (@as(u128, s[1]) << 64) | s[0],
+            else => unreachable,
+        };
+        var prod_mod: u128 = @intCast((@as(u256, s_abs) * @as(u256, u_val)) % @as(u256, v_val));
+        if (sn < 0 and prod_mod != 0) prod_mod = v_val - prod_mod;
+        try std.testing.expectEqual(expected_g % v_val, prod_mod);
+
+        // Also check extendedGcdSecondCofactor (used by mpz_invert)
+        var t: [3]Limb = undefined;
+        var tn: Size = 0;
+        const g_len2 = try extendedGcdSecondCofactor(alloc, &g, &t, &tn, &tc.u, &tc.v);
+        const got_g2: u128 = switch (g_len2) {
+            1 => g[0],
+            2 => (@as(u128, g[1]) << 64) | g[0],
+            else => unreachable,
+        };
+        try std.testing.expectEqual(expected_g, got_g2);
+        const t_abs_len: usize = @intCast(if (tn < 0) -tn else tn);
+        const t_abs: u128 = switch (t_abs_len) {
+            0 => 0,
+            1 => t[0],
+            2 => (@as(u128, t[1]) << 64) | t[0],
+            else => unreachable,
+        };
+        var t_mod: u128 = @intCast((@as(u256, t_abs) * @as(u256, v_val)) % @as(u256, u_val));
+        if (tn < 0 and t_mod != 0) t_mod = u_val - t_mod;
+        try std.testing.expectEqual(expected_g % u_val, t_mod);
     }
 }

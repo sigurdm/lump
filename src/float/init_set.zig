@@ -485,12 +485,15 @@ pub fn toFloat64(op: *const MpfStruct) callconv(.c) f64 {
     const bits: u64 = @bitCast(m);
     const sign_bit: u64 = bits & (@as(u64, 1) << 63);
     const mant53: u64 = (@as(u64, 1) << 52) | (bits & ((@as(u64, 1) << 52) - 1));
-    const unbiased = exp2 - 1;
-    if (unbiased > 1023) {
+    // Guard extreme exponents before `exp2 - 1` so `exp2 == minInt(i64)` cannot underflow/wrap.
+    if (exp2 > 1024) {
         return @bitCast(sign_bit | (@as(u64, 0x7ff) << 52));
     }
+    if (exp2 < -1073) {
+        return @bitCast(sign_bit);
+    }
+    const unbiased = exp2 - 1;
     if (unbiased < -1022) {
-        if (unbiased < -1074) return @bitCast(sign_bit);
         const shift: u6 = @intCast(-1022 - unbiased);
         const sub = mant53 >> shift;
         return @bitCast(sign_bit | sub);
@@ -597,10 +600,16 @@ pub fn extractDigitsAlloc(
     n_digits_in: usize,
     op: *const MpfStruct,
 ) Allocator.Error!DigitsResult {
-    const base = if (base_in == 0) @as(c_int, 10) else base_in;
+    // Normalize base per GNU MP manual: [-1, 1] -> 10; invalid bases (< -36 or > 62) also fall back
+    // to 10 here (the C ABI wrapper `formatStringC` returns NULL for bases outside [-36, 62]).
+    const base: c_int = if (base_in >= -1 and base_in <= 1)
+        10
+    else if (base_in < -36 or base_in > 62)
+        10
+    else
+        base_in;
     const upper = base < 0;
     const abs_base_u: u32 = @abs(base);
-    std.debug.assert(abs_base_u >= 2 and abs_base_u <= 62);
     const abs_base: c_int = @intCast(abs_base_u);
 
     if (op._mp_size == 0) {
@@ -930,6 +939,7 @@ fn formatDecimalFastC(
 
 /// Format `op` as NUL-terminated mantissa string (without radix point, writing leading exponent
 /// into `*expptr`, empty string `""` and `*expptr = 0` when zero; `mpf_get_str`).
+/// Returns `null` without modifying `str_opt` or `expptr` for out-of-range bases (`< -36` or `> 62`).
 pub fn formatStringC(
     allocator: Allocator,
     str_opt: ?[*]u8,
@@ -937,7 +947,9 @@ pub fn formatStringC(
     base_in: c_int,
     n_digits_in: usize,
     op: *const MpfStruct,
-) Allocator.Error![*:0]u8 {
+) Allocator.Error!?[*:0]u8 {
+    if (base_in < -36 or base_in > 62) return null;
+
     if (op._mp_size == 0) {
         expptr.* = 0;
         const out = str_opt orelse try memory.allocBytes(allocator, 1);
@@ -945,7 +957,7 @@ pub fn formatStringC(
         return @ptrCast(out);
     }
 
-    if (base_in == 0 or base_in == 10 or base_in == -10) {
+    if ((base_in >= -1 and base_in <= 1) or base_in == 10 or base_in == -10) {
         if (try formatDecimalFastC(allocator, str_opt, expptr, n_digits_in, op)) |fast_out| {
             return fast_out;
         }
@@ -1045,7 +1057,7 @@ fn c_getSi(op: *const MpfStruct) callconv(.c) c_long {
     const max_pos: Limb = @intCast(std.math.maxInt(c_long));
     return -1 - @as(c_long, @intCast((lo -% 1) & max_pos));
 }
-fn c_getStr(str_opt: ?[*]u8, expptr: *Exp, base_in: c_int, n_digits_in: usize, op: *const MpfStruct) callconv(.c) [*:0]u8 {
+fn c_getStr(str_opt: ?[*]u8, expptr: *Exp, base_in: c_int, n_digits_in: usize, op: *const MpfStruct) callconv(.c) ?[*:0]u8 {
     return formatStringC(memory.mpAllocator(), str_opt, expptr, base_in, n_digits_in, op) catch |err| memory.abortOnOom(err);
 }
 fn c_mpzSetF(rop: *MpzStruct, op: *const MpfStruct) callconv(.c) void {
@@ -1114,7 +1126,7 @@ test "mpf getDigitsAlloc huge exponents run in bounded precision without OOM" {
     try std.testing.expect(d_llp3.exp > 10_000_000);
 
     var c_exp: Exp = 0;
-    const c_str = try formatStringC(alloc, null, &c_exp, 10, 10, &f);
+    const c_str = (try formatStringC(alloc, null, &c_exp, 10, 10, &f)).?;
     defer memory.freeBytes(alloc, c_str, std.mem.len(c_str) + 1);
     try std.testing.expect(c_exp > 10_000_000);
 
@@ -1161,7 +1173,7 @@ test "mpf getDigitsAlloc huge exponents run in bounded precision without OOM" {
         _ = c_getD2exp(&exp_d2, &f);
         try std.testing.expectEqual(std.math.maxInt(c_long), exp_d2);
         var exp_b2: Exp = 0;
-        const s_b2 = try formatStringC(alloc, null, &exp_b2, 2, 8, &f);
+        const s_b2 = (try formatStringC(alloc, null, &exp_b2, 2, 8, &f)).?;
         defer memory.freeBytes(alloc, s_b2, std.mem.len(s_b2) + 1);
         try std.testing.expectEqual(std.math.maxInt(Exp), exp_b2);
     }
@@ -1262,7 +1274,7 @@ test "formatDecimalFastC matches extractDigitsAlloc across rounding, carry-out, 
         defer alloc.free(ref.digits);
 
         var exp_stack: Exp = 0;
-        const c_stack = try formatStringC(alloc, &stack_buf, &exp_stack, 10, tc.nd, &f);
+        const c_stack = (try formatStringC(alloc, &stack_buf, &exp_stack, 10, tc.nd, &f)).?;
         const s_stack = std.mem.span(c_stack);
         try std.testing.expectEqual(types.clampCast(Exp, ref.exp), exp_stack);
         if (ref.neg) {
@@ -1274,9 +1286,57 @@ test "formatDecimalFastC matches extractDigitsAlloc across rounding, carry-out, 
 
         // Also exercise str_opt == null heap-alloc return path of formatDecimalFastC
         var exp_heap: Exp = 0;
-        const c_heap = try formatStringC(alloc, null, &exp_heap, 0, tc.nd, &f);
+        const c_heap = (try formatStringC(alloc, null, &exp_heap, 0, tc.nd, &f)).?;
         defer memory.freeBytes(alloc, c_heap, std.mem.len(c_heap) + 1);
         try std.testing.expectEqual(exp_stack, exp_heap);
         try std.testing.expectEqualStrings(s_stack, std.mem.span(c_heap));
     }
+}
+
+test "formatStringC base validation and toFloat64 minInt(Exp) safety" {
+    const alloc = std.testing.allocator;
+    var f: MpfStruct = undefined;
+    try initPrecision(alloc, &f, 128);
+    defer clear(alloc, &f);
+    setFloat64(&f, 1234.5);
+
+    // Invalid bases (< -36 or > 62) must return null without modifying buffer or expptr.
+    const invalid_bases = [_]c_int{ std.math.minInt(c_int), -62, -37, 63, 100, std.math.maxInt(c_int) };
+    for (invalid_bases) |bad_base| {
+        var buf: [32]u8 = undefined;
+        @memset(&buf, 'X');
+        var exp_out: Exp = 777;
+        const res = try formatStringC(alloc, &buf, &exp_out, bad_base, 10, &f);
+        try std.testing.expect(res == null);
+        try std.testing.expectEqual(@as(Exp, 777), exp_out);
+        try std.testing.expectEqual(@as(u8, 'X'), buf[0]);
+    }
+
+    // Bases -1, 0, 1 all format in base 10.
+    for ([_]c_int{ -1, 0, 1 }) |b10| {
+        var buf: [32]u8 = undefined;
+        var exp_out: Exp = 0;
+        const res = (try formatStringC(alloc, &buf, &exp_out, b10, 5, &f)).?;
+        try std.testing.expectEqual(@as(Exp, 4), exp_out);
+        try std.testing.expectEqualStrings("12345", std.mem.span(res));
+    }
+
+    // Valid extreme bases -36 and 62 succeed.
+    {
+        var buf: [64]u8 = undefined;
+        var exp_out: Exp = 0;
+        const r36 = (try formatStringC(alloc, &buf, &exp_out, -36, 4, &f)).?;
+        try std.testing.expect(std.mem.len(r36) > 0);
+        const r62 = (try formatStringC(alloc, &buf, &exp_out, 62, 4, &f)).?;
+        try std.testing.expect(std.mem.len(r62) > 0);
+    }
+
+    // toFloat64 on minInt(Exp) must underflow cleanly to +-0.0 without i64 subtraction overflow.
+    const ro_limb = [_]Limb{1};
+    const tiny_pos = MpfStruct{ ._mp_prec = 2, ._mp_size = 1, ._mp_exp = std.math.minInt(types.Exponent), ._mp_d = @constCast(&ro_limb) };
+    const tiny_neg = MpfStruct{ ._mp_prec = 2, ._mp_size = -1, ._mp_exp = std.math.minInt(types.Exponent), ._mp_d = @constCast(&ro_limb) };
+    try std.testing.expectEqual(@as(f64, 0.0), toFloat64(&tiny_pos));
+    try std.testing.expectEqual(@as(f64, -0.0), toFloat64(&tiny_neg));
+    try std.testing.expect(!std.math.isInf(toFloat64(&tiny_pos)));
+    try std.testing.expect(!std.math.isInf(toFloat64(&tiny_neg)));
 }

@@ -1541,7 +1541,7 @@ pub fn mulDispatch(allocator: memory.Allocator, rp: []Limb, s1: []const Limb, s2
         return rp[rp.len - 1];
     }
     if ((s2.len >= thresholds.mul_schonhage_strassen_min and s1.len <= 2 * s2.len) or
-        (s1.len + s2.len >= 2 * thresholds.mul_schonhage_strassen_min and s2.len >= 768 and s1.len <= 6 * s2.len))
+        (s1.len + s2.len >= 2 * thresholds.mul_schonhage_strassen_min and s2.len >= thresholds.mul_toom6_min and s1.len <= 6 * s2.len))
     {
         try ssa.mulSchonhageStrassen(allocator, rp, s1, s2);
         return rp[rp.len - 1];
@@ -2037,8 +2037,8 @@ test "unbalanced SSA mulDispatch and register-resident small mulBasecase match r
         try std.testing.expectEqualSlices(Limb, &p_ref, &p_fast);
     }
 
-    // 2. Threshold-coupled unbalanced SSA dispatch: s1 + s2 >= 2 * mul_schonhage_strassen_min, s2 >= 768
-    const n2: usize = @max(@as(usize, 768), thresholds.mul_schonhage_strassen_min / 2);
+    // 2. Threshold-coupled unbalanced SSA dispatch: s1 + s2 >= 2 * mul_schonhage_strassen_min, s2 >= mul_toom6_min
+    const n2: usize = @max(thresholds.mul_toom6_min, thresholds.mul_schonhage_strassen_min / 2);
     const n1: usize = 2 * thresholds.mul_schonhage_strassen_min;
     const s1 = try alloc.alloc(Limb, n1);
     defer alloc.free(s1);
